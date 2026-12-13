@@ -675,7 +675,7 @@ function renderHome(prefill = '', msg = '') {
       ...(prefill ? [...joinBlock, h('div', { class: 'gap' }), ...createBlock] : [...createBlock, h('div', { class: 'gap' }), ...joinBlock]),
       err),
     rulesCard(),
-    MOCK ? h('p', { class: 'note light' }, '試しモード：このPCの同じブラウザのタブどうしだけでつながります') : null);
+    ...(MOCK ? [h('p', { class: 'note light' }, '試しモード：このPCの同じブラウザのタブどうしだけでつながります')] : []));
 }
 
 function renderRoom() {
@@ -694,8 +694,8 @@ function renderRoom() {
   else if (s.phase === 'reveal') body = viewReveal();
   else if (s.phase === 'standings') body = viewStandings();
   else if (s.phase === 'setEnd') body = viewSetEnd();
-  else body = [renderFatal('知らない状態です')];
-  appEl.replaceChildren(top, ...body);
+  else { renderFatal('知らない状態です'); return; }
+  appEl.replaceChildren(top, ...[body].flat(Infinity).filter(x => x != null && x !== false));
   tick();
 }
 
