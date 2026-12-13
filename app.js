@@ -9,6 +9,10 @@ const MAX_PLAYERS = 6;
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 見間違えやすい I O 0 1 を除く
 const RANK_LABEL = ['1位', '2位', '3位'];
 const PLAY_PHASES = ['choose', 'guess', 'reveal', 'standings'];
+const APP_NAME = 'トップ3ダービー';
+const ICON_PREFIX = 'data:image/jpeg;base64,';
+const ICON_MAX = 30000;                                // アイコン1枚の文字数の上限（ルールでも同じ上限）
+const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const appEl = document.getElementById('app');
 const dlg = document.getElementById('dlg');
@@ -27,6 +31,7 @@ let closeTried = { rid: null, at: 0 };
 let animKey = null;
 let closeArmed = false;
 let wakeLock = null;
+const standSeen = new Set();                           // 結果の動きを見せ終えたレース（同じ回で2度動かさない）
 
 // ===== 小さな道具 =====
 function h(tag, props, ...kids) {
@@ -122,6 +127,77 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && code) requestWake();
 });
 
+// ===== アイコン（写真から選ぶ・この端末に保存し、部屋の人にだけ見せる） =====
+const validIcon = v => typeof v === 'string' && v.startsWith(ICON_PREFIX) && v.length <= ICON_MAX;
+const myIcon = () => { const v = prefs.getItem('top3_icon'); return validIcon(v) ? v : null; };
+
+// 写真を真ん中で正方形に切り、小さな JPEG にする（描き直すので位置情報などの写真の付帯情報は残らない）
+async function toIcon(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, ng) => {
+      const i = new Image();
+      i.onload = () => ok(i);
+      i.onerror = ng;
+      i.src = url;
+    });
+    const S = 128;
+    const c = document.createElement('canvas');
+    c.width = S;
+    c.height = S;
+    const g = c.getContext('2d');
+    const m = Math.min(img.naturalWidth, img.naturalHeight);
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, S, S);
+    g.drawImage(img, (img.naturalWidth - m) / 2, (img.naturalHeight - m) / 2, m, m, 0, 0, S, S);
+    for (const q of [0.82, 0.7, 0.55, 0.4]) {
+      const d = c.toDataURL('image/jpeg', q);
+      if (validIcon(d)) return d;
+    }
+    throw new Error('too big');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// 写真を選ぶ入れ物は1つだけ置いておく（画面を描き直しても選んでいる途中の写真を失わない）
+const fileIn = h('input', { type: 'file', accept: 'image/*', id: 'iconfile', class: 'hidden-file', tabindex: '-1', 'aria-hidden': 'true' });
+document.body.append(fileIn);
+fileIn.addEventListener('change', async () => {
+  const f = fileIn.files?.[0];
+  fileIn.value = '';
+  if (!f) return;
+  try { await saveIcon(await toIcon(f)); } catch { toast('写真を読み込めませんでした'); }
+});
+const pickPhoto = () => fileIn.click();
+
+async function saveIcon(d) {
+  if (d) prefs.setItem('top3_icon', d); else prefs.removeItem('top3_icon');
+  if (code && room?.players?.[me]) {
+    await store.update({ [`rooms/${code}/players/${me}/icon`]: d || null }).catch(() => toast('アイコンを送れませんでした'));
+  }
+  if (room) renderRoom();
+  document.querySelectorAll('.picker').forEach(el => el.replaceWith(iconPicker()));
+}
+
+function avatarEl(icon, size = 'm') {
+  return validIcon(icon)
+    ? h('span', { class: `av ${size}` }, h('img', { src: icon, alt: '' }))
+    : h('span', { class: `av ${size} none`, 'aria-hidden': 'true' });
+}
+
+const avatar = (uid, size) => avatarEl(room?.players?.[uid]?.icon, size);
+
+function iconPicker() {
+  const cur = myIcon();
+  return h('div', { class: 'picker' },
+    h('button', { class: 'av-btn', type: 'button', 'aria-label': 'アイコンの写真を選ぶ', onclick: pickPhoto }, avatarEl(cur, 'l'), h('span', { class: 'cam' }, '📷')),
+    h('div', null,
+      h('div', { class: 'pick-t' }, 'アイコン'),
+      h('div', { class: 'note' }, cur ? '写真をタップすると変えられます' : '写真から選べます（なしでもOK）'),
+      cur ? h('button', { class: 'linkbtn', type: 'button', onclick: () => saveIcon(null) }, '写真を外す') : null));
+}
+
 // ===== 自作のお題（この端末に保存） =====
 function validQ(q) {
   return q && typeof q.t === 'string' && q.t.trim() && Array.isArray(q.o) && q.o.length === 7
@@ -189,7 +265,7 @@ async function createRoom(name) {
     const c = randomCode();
     const r = await store.transaction(`rooms/${c}/meta`, cur => (cur ? undefined : { hostUid: me, createdAt: store.now(), timerSec: 60 }));
     if (!r.committed) continue;
-    await store.update({ [`rooms/${c}/players/${me}`]: { name, joinedAt: store.now(), online: true } });
+    await store.update({ [`rooms/${c}/players/${me}`]: playerRecord(name, store.now()) });
     await store.update({ [`rooms/${c}/state`]: { phase: 'lobby', set: 0, round: 0, order: [me], ptr: 0 } });
     enterRoom(c);
     return;
@@ -205,8 +281,13 @@ async function joinRoom(c, name) {
     if (Object.keys(players).length >= MAX_PLAYERS) throw new Error('満員です（6人まで）');
     if (Object.values(players).some(p => p.name === name)) throw new Error('同じなまえの人がいます。少し変えてください');
   }
-  await store.update({ [`rooms/${c}/players/${me}`]: { name, joinedAt: players[me]?.joinedAt || store.now(), online: true } });
+  await store.update({ [`rooms/${c}/players/${me}`]: playerRecord(name, players[me]?.joinedAt || store.now()) });
   enterRoom(c);
+}
+
+function playerRecord(name, joinedAt) {
+  const icon = myIcon();
+  return icon ? { name, joinedAt, online: true, icon } : { name, joinedAt, online: true };
 }
 
 function enterRoom(c) {
@@ -396,7 +477,7 @@ async function shareLink() {
   if (MOCK) url.searchParams.set('mock', '1');
   const u = url.toString();
   if (navigator.share) {
-    try { await navigator.share({ title: 'トップ3予想', text: `部屋のコード ${code}`, url: u }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    try { await navigator.share({ title: APP_NAME, text: `部屋のコード ${code}`, url: u }); return; } catch (e) { if (e.name === 'AbortError') return; }
   }
   try { await navigator.clipboard.writeText(u); toast('リンクをコピーしました'); } catch { toast(u); }
 }
@@ -481,8 +562,14 @@ function tapSlot(k, write) {
 }
 
 // ===== 部品 =====
-function banner(title, sub) {
-  return h('div', { class: 'banner' }, h('div', { class: 'b-title' }, title), sub ? h('div', { class: 'b-sub' }, sub) : null);
+function banner(title, sub, uid) {
+  return h('div', { class: 'banner' },
+    uid ? avatar(uid, 'l') : null,
+    h('div', { class: 'b-title' }, title), sub ? h('div', { class: 'b-sub' }, sub) : null);
+}
+
+function bunting(n = 14) {
+  return h('div', { class: 'bunting', 'aria-hidden': 'true' }, Array.from({ length: n }, () => h('i')));
 }
 
 function timerEl(label) {
@@ -554,28 +641,189 @@ function progressCard(guessers, gs) {
   return h('div', { class: 'card' },
     h('div', { class: 'sec-title' }, `提出 ${done}/${guessers.length}人`),
     h('ul', { class: 'prog' }, guessers.map(u => h('li', { class: gs[u]?.done ? 'ok' : '' },
-      h('span', { class: 'pmark' }, gs[u]?.done ? '✓' : '…'),
-      h('span', { class: 'pname' }, nameOf(u)), youTag(u)))));
+      avatar(u, 's'),
+      h('span', { class: 'pname' }, nameOf(u)), youTag(u),
+      h('span', { class: 'pmark' }, gs[u]?.done ? '✓' : '…')))));
 }
 
-function rankingCard(s, withGain) {
-  const totals = s.totals || {};
-  const ids = [...new Set([...(s.order || []), ...Object.keys(totals)])].filter(u => room.players?.[u] || totals[u]);
-  ids.sort((a, b) => (totals[b] || 0) - (totals[a] || 0));
+// ===== 点数と順位（この回の前と後） =====
+const byTotal = (ids, tot) => [...ids].sort((a, b) => (tot[b] || 0) - (tot[a] || 0)); // 同点は出題順のまま
+function ranksOf(sorted, tot) {
+  const r = {};
   let prev = null;
   let rank = 0;
-  return h('div', { class: 'card' },
-    h('ol', { class: 'ranking' }, ids.map((u, i) => {
-      const t = totals[u] || 0;
-      if (t !== prev) { rank = i + 1; prev = t; }
-      const g = withGain ? s.gains?.[u] : null;
-      return h('li', { class: `rrow rank${Math.min(rank, 4)}` },
-        h('span', { class: 'rnum' }, rank),
-        h('span', { class: 'rname' }, nameOf(u), youTag(u),
-          withGain && u === s.asker ? h('span', { class: 'tag' }, '出題者') : null,
-          g ? h('span', { class: `rgain${g.pts ? '' : ' zero'}` }, `+${g.pts} ${g.hand}`) : null),
-        h('span', { class: 'rtotal' }, t, h('small', null, '点')));
-    })));
+  sorted.forEach((u, i) => {
+    const t = tot[u] || 0;
+    if (t !== prev) { rank = i + 1; prev = t; }
+    r[u] = rank;
+  });
+  return r;
+}
+
+function standingsData(s, withGain) {
+  const totals = s.totals || {};
+  const ids = [...new Set([...(s.order || []), ...Object.keys(totals)])].filter(u => room.players?.[u] || totals[u]);
+  const before = {};
+  for (const u of ids) before[u] = (totals[u] || 0) - (withGain ? (s.gains?.[u]?.pts || 0) : 0);
+  const prev = byTotal(ids, before);
+  const prevAt = new Map(prev.map((u, i) => [u, i]));
+  // 同点に並んだときは、前から上にいた人を上のままにする（追いついた人が追い越したように見せない）
+  const now = [...ids].sort((a, b) => (totals[b] || 0) - (totals[a] || 0) || prevAt.get(a) - prevAt.get(b));
+  return {
+    ids, totals, before, now, prev,
+    rankNow: ranksOf(now, totals),
+    rankBefore: ranksOf(prev, before),
+    hadScore: ids.some(u => before[u] > 0),   // 最初の回は「上がった・下がった」を出さない
+  };
+}
+
+function countUp(el, from, to, ms) {
+  if (from === to) { el.textContent = to; return; }
+  const t0 = performance.now();
+  const step = t => {
+    const k = Math.min(1, (t - t0) / ms);
+    el.textContent = Math.round(from + (to - from) * k);
+    if (k < 1 && el.isConnected) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// 結果の順位表。animate のときは「前の順位」から始めて、点が入り、並びが入れ替わる。
+function rankingCard(s, { withGain = false, animate = false } = {}) {
+  const d = standingsData(s, withGain);
+  const ol = h('ol', { class: 'ranking' });
+  const rows = new Map();
+  for (const u of d.ids) {
+    const g = withGain ? s.gains?.[u] : null;
+    const r = {
+      rnum: h('span', { class: 'rnum' }),
+      tot: h('span', null),
+      gainEl: g ? h('span', { class: `rgain${g.pts ? '' : ' zero'}` }, `+${g.pts} ${g.hand}`) : null,
+      moveEl: h('span', { class: 'rmove' }),
+    };
+    r.li = h('li', { class: 'rrow' },
+      r.rnum, avatar(u, 'm'),
+      h('div', { class: 'rmain' },
+        h('div', { class: 'rname' }, nameOf(u), youTag(u)),
+        h('div', { class: 'rtags' }, withGain && u === s.asker ? h('span', { class: 'tag' }, '出題者') : null, r.gainEl, r.moveEl)),
+      h('span', { class: 'rtotal' }, r.tot, h('small', null, '点')));
+    rows.set(u, r);
+  }
+  const setRank = (u, rank) => {
+    const r = rows.get(u);
+    r.rnum.textContent = rank;
+    r.li.className = `rrow rank${Math.min(rank, 4)}`;
+  };
+  const setMove = (u, pop) => {
+    if (!withGain || !d.hadScore) return 0;
+    const diff = d.rankBefore[u] - d.rankNow[u];
+    const r = rows.get(u);
+    r.moveEl.textContent = diff > 0 ? `▲${diff}` : diff < 0 ? `▼${-diff}` : '';
+    r.moveEl.className = `rmove${diff > 0 ? ' up' : diff < 0 ? ' down' : ''}${pop ? ' pop' : ''}`;
+    return diff;
+  };
+
+  if (!animate) {
+    for (const u of d.now) {
+      ol.append(rows.get(u).li);
+      setRank(u, d.rankNow[u]);
+      rows.get(u).tot.textContent = d.totals[u] || 0;
+      setMove(u, false);
+    }
+    return h('div', { class: 'card' }, ol);
+  }
+
+  // 前の順位で並べておく
+  for (const u of d.prev) {
+    const r = rows.get(u);
+    ol.append(r.li);
+    setRank(u, d.rankBefore[u]);
+    r.tot.textContent = d.before[u];
+    r.gainEl?.classList.add('pending');
+  }
+  // 点が入る
+  setTimeout(() => {
+    if (!ol.isConnected) return;
+    for (const u of d.ids) {
+      const r = rows.get(u);
+      if (r.gainEl) { r.gainEl.classList.remove('pending'); r.gainEl.classList.add('pop'); }
+      countUp(r.tot, d.before[u], d.totals[u] || 0, 600);
+    }
+  }, 1500);
+  // 並びが入れ替わる（いまの位置から新しい位置へすべらせる）
+  setTimeout(() => {
+    if (!ol.isConnected) return;
+    const first = new Map(d.ids.map(u => [u, rows.get(u).li.getBoundingClientRect().top]));
+    for (const u of d.now) ol.append(rows.get(u).li);
+    let moved = false;
+    for (const u of d.ids) {
+      const r = rows.get(u);
+      setRank(u, d.rankNow[u]);
+      const diff = setMove(u, true);
+      if (diff > 0) r.li.classList.add('up');
+      const dy = first.get(u) - r.li.getBoundingClientRect().top;
+      if (dy) {
+        moved = true;
+        r.li.style.transition = 'none';
+        r.li.style.transform = `translateY(${dy}px)`;
+      }
+    }
+    void ol.offsetHeight;
+    for (const u of d.ids) {
+      const li = rows.get(u).li;
+      if (li.style.transform) {
+        li.style.transition = 'transform .8s cubic-bezier(.2, .9, .25, 1)';
+        li.style.transform = '';
+      }
+    }
+    if (moved) { beep(784, 0.09); setTimeout(() => beep(1047, 0.14), 110); }
+  }, 2300);
+  return h('div', { class: 'card' }, ol);
+}
+
+// コース：出題順の枠に並び、合計点のぶんだけ前に進む
+function raceCard(s, animate) {
+  const d = standingsData(s, true);
+  const lanes = (s.order || []).filter(u => d.ids.includes(u));
+  const scale = Math.max(6, ...lanes.map(u => d.totals[u] || 0));
+  const pos = t => 5 + (t / scale) * 84;
+  const runners = [];
+  const card = h('div', { class: 'card race' },
+    h('div', { class: 'sec-title' }, 'レース展開', h('small', null, `第${s.round + 1}レースまで`)),
+    lanes.map((u, i) => {
+      const from = pos(d.before[u]);
+      const to = pos(d.totals[u] || 0);
+      const runner = h('div', { class: 'runner', style: `left:${animate ? from : to}%` }, avatar(u, 's'));
+      runners.push({ runner, to, moves: from !== to });
+      return h('div', { class: 'lane' },
+        h('span', { class: `gate g${i + 1}` }, i + 1),
+        h('div', { class: 'turf' }, runner));
+    }));
+  if (animate) {
+    setTimeout(() => {
+      if (!card.isConnected) return;
+      for (const r of runners) {
+        r.runner.style.left = `${r.to}%`;
+        if (r.moves) r.runner.classList.add('go');
+      }
+    }, 300);
+  }
+  return card;
+}
+
+// 表彰台：左から2位・1位・3位
+function podium(s) {
+  const d = standingsData(s, false);
+  const top = d.now.slice(0, 3);
+  const cols = [top[1], top[0], top[2]];
+  return h('div', { class: 'podium' }, cols.map((u, i) => (u
+    ? h('div', { class: `pcol p${[2, 1, 3][i]}` },
+      d.rankNow[u] === 1 ? h('div', { class: 'crown' }, '👑') : null,
+      avatar(u, i === 1 ? 'xl' : 'l'),
+      h('div', { class: 'pdname' }, nameOf(u)),
+      h('div', { class: 'ppts' }, `${d.totals[u] || 0}点`),
+      h('div', { class: 'pstep' }, d.rankNow[u]))
+    : h('div', { class: 'pcol' }))));
 }
 
 function timerToggle() {
@@ -608,11 +856,19 @@ function spectatorNote() {
 }
 
 // ===== 画面 =====
+// 表彰式だけ夜にする
+function setNight(on) {
+  document.body.classList.toggle('night', on);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', on ? '#16205a' : '#bfe6ff');
+}
+
 function renderLoading(msg) {
+  setNight(false);
   appEl.replaceChildren(h('div', { class: 'loading' }, h('div', { class: 'spin' }), msg));
 }
 
 function renderFatal(msg) {
+  setNight(false);
   appEl.replaceChildren(h('div', { class: 'card' }, h('div', { class: 'sec-title' }, 'うまく始められませんでした'), h('p', null, msg)));
 }
 
@@ -623,8 +879,8 @@ function rulesCard() {
       h('li', null, '出題者がお題を1枚引き、A〜Gの中から自分の1〜3位をこっそり決めます'),
       h('li', null, 'ほかの全員が、出題者の1〜3位を予想して提出します'),
       h('li', null, '出題者の次の人から1人ずつ予想をめくり、理由も話します。最後に正解を発表'),
-      h('li', null, '出題者以外の人が、当たり方に応じて点をもらいます'),
-      h('li', null, '全員が1回ずつ出題したら1セット終わり。点数は足していきます')),
+      h('li', null, '出題者以外の人が、当たり方に応じて点をもらいます。1問ごとに、合計点のレースと順位の入れ替わりが見られます'),
+      h('li', null, '1問＝1レース。全員が1回ずつ出題したら1セット終わりで、表彰式。点数は足していきます')),
     h('table', { class: 'hands' }, h('tbody', null, HANDS.map(x => h('tr', null,
       h('td', { class: 'hp' }, `${x.pts}点`), h('td', { class: 'hn' }, x.hand), h('td', null, x.desc))))),
     h('p', { class: 'note' }, 'いくつも当てはまるときは、一番高い点だけをもらいます。例：正解が A・G・C で予想が A・C・E なら、プクプクの2点（1位のAでタンの1点にも当たるが、高いほう）'));
@@ -664,12 +920,16 @@ function renderHome(prefill = '', msg = '') {
   const joinBlock = [h('label', { class: 'lab' }, '友達の部屋に入る'), codeIn, btnJoin];
   const createBlock = [h('label', { class: 'lab' }, '自分が部屋を作る'), btnCreate];
 
+  setNight(false);
   appEl.replaceChildren(
+    bunting(),
     h('div', { class: 'hero' },
       h('div', { class: 'logo' }, h('span', { class: 'm m1' }, '1'), h('span', { class: 'm m2' }, '2'), h('span', { class: 'm m3' }, '3')),
-      h('h1', null, 'トップ3予想'),
+      h('h1', null, APP_NAME),
       h('p', { class: 'lead' }, 'あの人の1〜3位、当てられる？')),
     h('div', { class: 'card' },
+      iconPicker(),
+      h('div', { class: 'gap' }),
       h('label', { class: 'lab' }, 'あなたのなまえ'), nameIn,
       h('div', { class: 'gap' }),
       ...(prefill ? [...joinBlock, h('div', { class: 'gap' }), ...createBlock] : [...createBlock, h('div', { class: 'gap' }), ...joinBlock]),
@@ -682,10 +942,11 @@ function renderRoom() {
   if (!room?.state) return;
   const s = room.state;
   const playing = PLAY_PHASES.includes(s.phase);
+  setNight(s.phase === 'setEnd');
   const top = h('div', { class: 'top' },
-    h('div', { class: 'brand' }, 'トップ3予想'),
+    h('div', { class: 'brand' }, APP_NAME),
     h('div', { class: 'top-r' },
-      playing ? h('span', { class: 'chip' }, `第${s.set}セット ${s.round + 1}/${s.order.length}問`) : null,
+      playing ? h('span', { class: 'chip' }, `第${s.set}セット ${s.round + 1}/${s.order.length}R`) : null,
       h('span', { class: 'chip' }, `部屋 ${code}`)));
   let body;
   if (s.phase === 'lobby') body = viewLobby();
@@ -704,6 +965,7 @@ function viewLobby() {
   const order = computeOrder();
   const canEdit = canDrive([]);
   const out = [];
+  out.push(banner('パドック', '全員そろったら、ゲートイン！'));
   out.push(h('div', { class: 'card center' },
     h('div', { class: 'q-label' }, '部屋のコード'),
     h('div', { class: 'bigcode' }, code),
@@ -711,18 +973,22 @@ function viewLobby() {
     h('div', { class: 'note' }, 'リンクを開くか、このコードを入れると参加できます')));
 
   out.push(h('div', { class: 'card' },
-    h('div', { class: 'sec-title' }, `メンバー ${order.length}/${MAX_PLAYERS}人`),
+    h('div', { class: 'sec-title' }, '出走メンバー', h('small', null, `${order.length}/${MAX_PLAYERS}人`)),
     h('ol', { class: 'members' }, order.map((u, i) => h('li', { class: 'mem' },
-      h('span', { class: 'num' }, i + 1),
-      h('span', { class: `dot${isOnline(u) ? ' on' : ''}`, title: isOnline(u) ? 'つながっています' : 'つながっていません' }),
-      h('span', { class: 'mname' }, nameOf(u)),
-      u === room.meta.hostUid ? h('span', { class: 'tag' }, 'ホスト') : null,
-      youTag(u),
+      h('span', { class: `gate g${i + 1}` }, i + 1),
+      u === me
+        ? h('button', { class: 'av-btn', type: 'button', 'aria-label': 'アイコンの写真を選ぶ', onclick: pickPhoto }, avatar(u, 'm'), h('span', { class: 'cam' }, '📷'))
+        : avatar(u, 'm'),
+      h('div', { class: 'mmain' },
+        h('div', { class: 'mline' },
+          h('span', { class: `dot${isOnline(u) ? ' on' : ''}`, title: isOnline(u) ? 'つながっています' : 'つながっていません' }),
+          h('span', { class: 'mname' }, nameOf(u))),
+        h('div', { class: 'rtags' }, u === room.meta.hostUid ? h('span', { class: 'tag' }, 'ホスト') : null, youTag(u))),
       canEdit ? h('span', { class: 'mctl' },
         h('button', { class: 'ib', type: 'button', disabled: i === 0, 'aria-label': '上へ', onclick: () => { const o = [...order]; [o[i - 1], o[i]] = [o[i], o[i - 1]]; setOrder(o); } }, '↑'),
         h('button', { class: 'ib', type: 'button', disabled: i === order.length - 1, 'aria-label': '下へ', onclick: () => { const o = [...order]; [o[i + 1], o[i]] = [o[i], o[i + 1]]; setOrder(o); } }, '↓'),
         u !== me ? h('button', { class: 'ib x', type: 'button', 'aria-label': '外す', onclick: () => removePlayer(u) }, '×') : null) : null))),
-    h('div', { class: 'note' }, '1番の人から順に出題します。予想の発表は、出題者の次の人から'),
+    h('div', { class: 'note' }, '1番の人から順に出題します。予想の発表は、出題者の次の人から。自分のアイコンをタップすると写真を選べます'),
     canEdit ? h('button', { class: 'btn sub', type: 'button', onclick: () => setOrder(shuffle(order)) }, '順番をシャッフル') : null));
 
   out.push(h('div', { class: 'card' },
@@ -737,7 +1003,7 @@ function viewLobby() {
       out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(true) }, '続ける（点数を引き継ぐ）'));
       out.push(h('button', { class: 'btn sub', type: 'button', disabled: few, onclick: () => startSet(false) }, '最初から（0点にもどす）'));
     } else {
-      out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(false) }, few ? '2人以上で始められます' : 'ゲームを始める'));
+      out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(false) }, few ? '2人以上で始められます' : 'ゲートイン！（ゲームを始める）'));
     }
   } else {
     out.push(h('div', { class: 'wait' }, `${nameOf(room.meta.hostUid)}さんが始めるのを待っています`));
@@ -754,7 +1020,7 @@ function viewChoose() {
   if (s.asker === me) {
     syncPicks(room.rounds?.[rid]?.answer);
     const write = str => store.update({ [`rooms/${code}/rounds/${rid}/answer`]: str }).catch(() => toast('送れませんでした'));
-    out.push(banner('あなたが出題者です', '自分の1〜3位を、1位から順にタップ'));
+    out.push(banner('あなたが出題者です', '自分の1〜3位を、1位から順にタップ', me));
     out.push(timerEl(timeUp ? '時間です！決まったら「これで決定」' : '順位を決める時間'));
     out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
     out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write) }));
@@ -763,7 +1029,7 @@ function viewChoose() {
       h('button', { class: 'btn', type: 'button', disabled: picks.p.includes(null), onclick: confirmAnswer }, 'これで決定')));
   } else {
     if (!s.order.includes(me)) out.push(spectatorNote());
-    out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, 'どれを選びそうか、考えておこう'));
+    out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, 'どれを選びそうか、考えておこう', s.asker));
     out.push(timerEl('順位を決める時間'));
     out.push(questionCard(s.q));
     if (!isOnline(s.asker) && canDrive([])) {
@@ -793,7 +1059,7 @@ function viewGuess() {
       out.push(slots(picks.p, s.q));
       out.push(h('button', { class: 'btn sub', type: 'button', onclick: () => writeGuess(false) }, 'やり直す'));
     } else {
-      out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, '1位から順にタップして予想'));
+      out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, '1位から順にタップして予想', s.asker));
       out.push(timerEl('予想の時間'));
       out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
       out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write) }));
@@ -828,7 +1094,7 @@ function viewReveal() {
   out.push(banner(shown ? '正解発表！' : '予想を発表', s.q.t));
 
   out.push(h('div', { class: `card ans${shown ? ' open' : ''}${shown && animate ? ' flip' : ''}` },
-    h('div', { class: 'who' }, `出題者 ${nameOf(s.asker)}さんの答え`, youTag(s.asker)),
+    h('div', { class: 'who' }, avatar(s.asker, 's'), `出題者 ${nameOf(s.asker)}さんの答え`, youTag(s.asker)),
     shown ? rankRows(ans, s.q, true) : minis([null, null, null], null, true)));
 
   s.revealOrder.forEach((u, i) => {
@@ -838,7 +1104,7 @@ function viewReveal() {
     const gain = shown ? (s.gains?.[u] || { pts: 0, hand: '未提出' }) : null;
     out.push(h('div', { class: `card gcard${latest ? ' latest' : ''}${open && animate && i === step - 1 ? ' flip' : ''}` },
       h('div', { class: 'grow' },
-        h('div', { class: 'gname' }, nameOf(u), youTag(u)),
+        h('div', { class: 'gname' }, avatar(u, 's'), nameOf(u), youTag(u)),
         gain ? h('div', { class: `gain${gain.pts ? '' : ' zero'}` }, h('span', { class: 'hand' }, gain.hand), h('span', { class: 'pts' }, `+${gain.pts}`)) : null),
       open ? (latest ? rankRows(p, s.q, false) : minis(p, shown ? ans : null)) : minis([null, null, null], null, true),
       open && !gs[u] ? h('div', { class: 'note' }, '時間内に予想が届きませんでした') : null));
@@ -855,7 +1121,7 @@ function viewReveal() {
   let drivers;
   if (step < G) { label = `${nameOf(s.revealOrder[step])}さんの予想をめくる`; drivers = [s.asker, s.revealOrder[step]]; }
   else if (step === G) { label = '正解を発表する'; drivers = [s.asker]; }
-  else { label = '総合点を見る'; drivers = [s.asker]; }
+  else { label = 'レースの結果を見る'; drivers = [s.asker]; }
   if (canDrive(drivers)) out.push(h('button', { class: 'btn big', type: 'button', onclick: revealNext }, label));
   else out.push(h('div', { class: 'wait' }, step < G ? `${nameOf(s.revealOrder[step])}さんか出題者がめくります` : `${nameOf(s.asker)}さんが進めます`));
   return out;
@@ -866,11 +1132,15 @@ function viewStandings() {
   const last = s.round + 1 >= s.order.length;
   const nextAsker = last ? null : s.order[s.round + 1];
   const out = [];
-  out.push(banner(`${s.round + 1}問目の結果`, last ? 'このセット最後の問題でした' : `次は ${nameOf(nextAsker)}さんが出題します`));
-  out.push(rankingCard(s, true));
+  const key = `${code}|${s.set}|${s.rid}`;
+  const animate = !REDUCED && !standSeen.has(key);
+  standSeen.add(key);
+  out.push(banner(`第${s.round + 1}レース 結果`, last ? 'このセット最後のレースでした' : `次は ${nameOf(nextAsker)}さんが出題します`));
+  out.push(raceCard(s, animate));
+  out.push(rankingCard(s, { withGain: true, animate }));
   const drivers = last ? [s.asker] : [nextAsker];
   if (canDrive(drivers)) {
-    out.push(h('button', { class: 'btn big', type: 'button', onclick: nextRound }, last ? 'セットの結果を見る' : `次へ（${nameOf(nextAsker)}さんが出題）`));
+    out.push(h('button', { class: 'btn big', type: 'button', onclick: nextRound }, last ? '表彰式へ' : `次のレースへ（${nameOf(nextAsker)}さんが出題）`));
   } else {
     out.push(h('div', { class: 'wait' }, `${nameOf(drivers[0])}さんが進めます`));
   }
@@ -884,12 +1154,14 @@ function viewSetEnd() {
   const best = Math.max(0, ...ids.map(u => totals[u] || 0));
   const winners = ids.filter(u => (totals[u] || 0) === best);
   const out = [];
+  out.push(banner('表彰式', `第${s.set}セット おつかれさま！`));
   out.push(h('div', { class: 'card win' },
-    h('div', { class: 'q-label' }, `第${s.set}セット 終了`),
-    h('div', { class: 'trophy' }, '🏆'),
+    h('div', { class: 'fireworks', 'aria-hidden': 'true' }, [1, 2, 3, 4, 5, 6].map(i => h('i', { class: `fw f${i}` }))),
+    h('div', { class: 'win-label' }, best > 0 ? '優勝' : '引き分け'),
     h('div', { class: 'wname' }, best > 0 ? `${winners.map(nameOf).join('さん・')}さん` : '全員0点'),
-    h('div', { class: 'note' }, best > 0 ? `${best}点でトップ！` : 'もう1セットで取り返そう')));
-  out.push(rankingCard(s, false));
+    h('div', { class: 'note' }, best > 0 ? `${best}点でトップ！` : 'もう1セットで取り返そう'),
+    podium(s)));
+  out.push(rankingCard(s));
   const newcomers = Object.keys(room.players || {}).filter(u => !s.order.includes(u));
   if (newcomers.length) out.push(h('div', { class: 'note light' }, `次のセットから参加：${newcomers.map(nameOf).join('、')}`));
   if (canDrive([])) {

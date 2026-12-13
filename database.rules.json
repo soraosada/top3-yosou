@@ -17,6 +17,7 @@
             "name": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 12" },
             "online": { ".validate": "newData.isBoolean()" },
             "joinedAt": { ".validate": "newData.isNumber()" },
+            "icon": { ".validate": "newData.isString() && newData.val().beginsWith('data:image/jpeg;base64,') && newData.val().length <= 30000" },
             "$other": { ".validate": false }
           }
         },
