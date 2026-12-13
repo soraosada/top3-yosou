@@ -1,0 +1,52 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "rooms": {
+      "$code": {
+        ".read": "auth != null && $code.matches(/^[A-Z2-9]{4}$/)",
+        ".write": "auth != null && !newData.exists() && data.child('meta/hostUid').val() === auth.uid",
+        "meta": {
+          ".write": "auth != null && $code.matches(/^[A-Z2-9]{4}$/) && (!data.exists() || data.child('hostUid').val() === auth.uid)",
+          ".validate": "newData.hasChildren(['hostUid', 'createdAt', 'timerSec']) && newData.child('hostUid').val() === auth.uid && newData.child('createdAt').isNumber() && (newData.child('timerSec').val() === 30 || newData.child('timerSec').val() === 60)"
+        },
+        "players": {
+          "$uid": {
+            ".write": "auth != null && root.child('rooms').child($code).child('meta').exists() && (auth.uid === $uid || root.child('rooms').child($code).child('meta/hostUid').val() === auth.uid)",
+            ".validate": "newData.hasChildren(['name', 'joinedAt']) && newData.child('joinedAt').isNumber()",
+            "name": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 12" },
+            "online": { ".validate": "newData.isBoolean()" },
+            "joinedAt": { ".validate": "newData.isNumber()" },
+            "$other": { ".validate": false }
+          }
+        },
+        "state": {
+          ".write": "auth != null && root.child('rooms').child($code).child('players').child(auth.uid).exists()",
+          ".validate": "newData.hasChildren(['phase']) && newData.child('phase').isString()"
+        },
+        "deck": {
+          ".write": "auth != null && root.child('rooms').child($code).child('players').child(auth.uid).exists()"
+        },
+        "rounds": {
+          "$rid": {
+            "answer": {
+              ".write": "auth != null && root.child('rooms').child($code).child('state/asker').val() === auth.uid && root.child('rooms').child($code).child('state/rid').val() === $rid && root.child('rooms').child($code).child('state/phase').val() === 'choose'",
+              ".validate": "newData.isString() && newData.val().matches(/^[A-G-]{3}$/)"
+            },
+            "guesses": {
+              "$uid": {
+                ".write": "auth != null && auth.uid === $uid && root.child('rooms').child($code).child('players').child(auth.uid).exists() && root.child('rooms').child($code).child('state/rid').val() === $rid && root.child('rooms').child($code).child('state/phase').val() === 'guess'",
+                ".validate": "newData.hasChildren(['p']) && newData.child('p').isString() && newData.child('p').val().matches(/^[A-G-]{3}$/)",
+                "done": { ".validate": "newData.isBoolean()" },
+                "p": { ".validate": "newData.isString()" },
+                "$other": { ".validate": false }
+              }
+            },
+            "$other": { ".validate": false }
+          }
+        },
+        "$other": { ".validate": false }
+      }
+    }
+  }
+}
