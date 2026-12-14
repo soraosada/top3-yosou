@@ -1,5 +1,7 @@
 import { QUESTIONS } from './questions.js';
 import { LETTERS, HANDS, scoreGuess, decodePicks, encodePicks } from './scoring.js';
+import { CPUS, cpuById, cpuAnswer, cpuGuess } from './cpu.js';
+import { createSoloStore } from './store-mock.js';
 
 // ===== 設定 =====
 const params = new URLSearchParams(location.search);
@@ -10,6 +12,7 @@ const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 見間違えやすい 
 const RANK_LABEL = ['1位', '2位', '3位'];
 const PLAY_PHASES = ['choose', 'guess', 'reveal', 'standings'];
 const APP_NAME = 'トップ3ダービー';
+const SOLO_KEY = 'top3_solo';                          // 1人で遊ぶ部屋の保存先（このタブの中だけ）
 const ICON_PREFIX = 'data:image/jpeg;base64,';
 const ICON_MAX = 30000;                                // アイコン1枚の文字数の上限（ルールでも同じ上限）
 const REDUCED = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -31,6 +34,10 @@ let closeTried = { rid: null, at: 0 };
 let animKey = null;
 let closeArmed = false;
 let wakeLock = null;
+let netStore = null;                                  // 1人で遊ぶあいだ、通信する方の保存先をよけておく
+let solo = false;
+let cpuTimers = [];
+const cpuPlanned = new Set();                          // コンピュータの番の二重予約を防ぐ
 const standSeen = new Set();                           // 結果の動きを見せ終えたレース（同じ回で2度動かさない）
 
 // ===== 小さな道具 =====
@@ -186,7 +193,13 @@ function avatarEl(icon, size = 'm') {
     : h('span', { class: `av ${size} none`, 'aria-hidden': 'true' });
 }
 
-const avatar = (uid, size) => avatarEl(room?.players?.[uid]?.icon, size);
+function avatar(uid, size = 'm') {
+  const p = room?.players?.[uid];
+  const cpu = p?.cpu && cpuById(p.cpu);
+  return cpu
+    ? h('span', { class: `av ${size} cpu ${cpu.id}`, 'aria-hidden': 'true' }, cpu.face)
+    : avatarEl(p?.icon, size);
+}
 
 function iconPicker() {
   const cur = myIcon();
@@ -292,10 +305,12 @@ function playerRecord(name, joinedAt) {
 
 function enterRoom(c) {
   code = c;
-  prefs.setItem('top3_last', c);
-  const url = new URL(location.href);
-  url.searchParams.set('r', c);
-  history.replaceState(null, '', url);
+  if (!solo) {
+    prefs.setItem('top3_last', c);
+    const url = new URL(location.href);
+    url.searchParams.set('r', c);
+    history.replaceState(null, '', url);
+  }
   unpresence = store.presence(`rooms/${c}/players/${me}/online`);
   unwatch = store.watch(`rooms/${c}`, onRoom);
   requestWake();
@@ -309,10 +324,92 @@ function exitRoom() {
   unpresence = null;
   code = null;
   room = null;
+  clearCpus();
+  standSeen.clear();
+  picks = { key: null, p: [null, null, null] };
+  animKey = null;
+  releaseWake();
+  if (solo) {
+    solo = false;
+    sessionStorage.removeItem(SOLO_KEY);
+    store = netStore;
+    me = store.uid;
+    return;
+  }
   const url = new URL(location.href);
   url.searchParams.delete('r');
   history.replaceState(null, '', url);
-  releaseWake();
+}
+
+// ===== 1人で遊ぶ（コンピュータと） =====
+const cpuOf = uid => room?.players?.[uid]?.cpu || null;
+const cpuRecord = (c, joinedAt) => ({ name: c.name, cpu: c.id, joinedAt, online: true });
+
+function useSoloStore() {
+  netStore = netStore || store;
+  store = createSoloStore(SOLO_KEY);
+  me = store.uid;
+  solo = true;
+}
+
+async function startSolo(name) {
+  sessionStorage.removeItem(SOLO_KEY);
+  useSoloStore();
+  const c = `solo-${Date.now().toString(36)}`;
+  const now = store.now();
+  const [teiban, kimagure, amanoja] = CPUS;
+  const players = { [me]: playerRecord(name, now) };
+  CPUS.forEach((x, i) => { players[x.id] = cpuRecord(x, now + i + 1); });
+  await store.update({
+    [`rooms/${c}/meta`]: { hostUid: me, createdAt: now, timerSec: 60 },
+    [`rooms/${c}/players`]: players,
+    [`rooms/${c}/state`]: { phase: 'lobby', set: 0, round: 0, order: [teiban.id, me, kimagure.id, amanoja.id], ptr: 0 },
+  });
+  enterRoom(c);
+}
+
+// 抜いたコンピュータを呼び戻す
+async function callCpu() {
+  const c = CPUS.find(x => !room.players?.[x.id]);
+  if (!c) return;
+  await store.update({ [`rooms/${code}/players/${c.id}`]: cpuRecord(c, store.now()) });
+}
+
+function clearCpus() {
+  cpuTimers.forEach(clearTimeout);
+  cpuTimers = [];
+  cpuPlanned.clear();
+}
+
+// コンピュータの番なら、少し考えるふりをしてから進める
+function runCpus() {
+  const s = room.state;
+  const c = code;
+  const later = (key, ms, fn) => {
+    if (cpuPlanned.has(key)) return;
+    cpuPlanned.add(key);
+    cpuTimers.push(setTimeout(() => {
+      cpuPlanned.delete(key);
+      const cur = room?.state;
+      if (code === c && cur && cur.phase === s.phase && cur.rid === s.rid) fn(cur);
+    }, ms));
+  };
+  if (s.phase === 'choose' && cpuOf(s.asker)) {
+    later(`${s.rid}|choose`, 2500, async cur => {
+      await store.update({ [`rooms/${c}/rounds/${cur.rid}/answer`]: encodePicks(cpuAnswer(cpuOf(cur.asker), cur.q)) });
+      const deadline = store.now() + timerSec() * 1000;
+      await txState(x => x.phase === 'choose' && x.rid === cur.rid, x => ({ ...x, phase: 'guess', deadline }));
+    });
+  }
+  if (s.phase === 'guess') {
+    const gs = room.rounds?.[s.rid]?.guesses || {};
+    for (const u of s.revealOrder) {
+      if (!cpuOf(u) || gs[u]?.done) continue;
+      later(`${s.rid}|guess|${u}`, 1200 + rand(3000), cur => store.update({
+        [`rooms/${c}/rounds/${cur.rid}/guesses/${u}`]: { p: encodePicks(cpuGuess(cpuOf(u), cpuOf(cur.asker), cur.q)), done: true },
+      }));
+    }
+  }
 }
 
 async function leaveRoom() {
@@ -486,9 +583,10 @@ async function shareLink() {
 function onRoom(v) {
   if (!code) return;
   if (!v || !v.meta) {
+    const wasSolo = solo;
     exitRoom();
-    prefs.removeItem('top3_last');
-    renderHome('', '部屋が閉じられました');
+    if (!wasSolo) prefs.removeItem('top3_last');
+    renderHome('', wasSolo ? '' : '部屋が閉じられました');
     return;
   }
   room = v;
@@ -506,6 +604,7 @@ function onRoom(v) {
     if (allDone || store.now() > s.deadline + 600) tryCloseGuess();
   }
   renderRoom();
+  if (solo) runCpus();
 }
 
 function tick() {
@@ -848,7 +947,9 @@ function closeRoomBtn() {
       closeArmed = false;
       closeRoom();
     },
-  }, closeArmed ? 'もう一度押すと部屋を閉じます' : '部屋を閉じる');
+  }, solo
+    ? (closeArmed ? 'もう一度押すとやめます' : 'やめてホームにもどる')
+    : (closeArmed ? 'もう一度押すと部屋を閉じます' : '部屋を閉じる'));
 }
 
 function spectatorNote() {
@@ -917,6 +1018,12 @@ function renderHome(prefill = '', msg = '') {
     run(btnJoin, () => joinRoom(c, n));
   } }, '部屋に入る');
 
+  const btnSolo = h('button', { class: 'btn sub', type: 'button', onclick: () => {
+    const n = getName();
+    if (n) run(btnSolo, () => startSolo(n));
+  } }, 'コンピュータと遊ぶ');
+  const soloBlock = [h('label', { class: 'lab' }, '1人で遊ぶ'), btnSolo];
+
   const joinBlock = [h('label', { class: 'lab' }, '友達の部屋に入る'), codeIn, btnJoin];
   const createBlock = [h('label', { class: 'lab' }, '自分が部屋を作る'), btnCreate];
 
@@ -933,6 +1040,8 @@ function renderHome(prefill = '', msg = '') {
       h('label', { class: 'lab' }, 'あなたのなまえ'), nameIn,
       h('div', { class: 'gap' }),
       ...(prefill ? [...joinBlock, h('div', { class: 'gap' }), ...createBlock] : [...createBlock, h('div', { class: 'gap' }), ...joinBlock]),
+      h('div', { class: 'gap' }),
+      ...soloBlock,
       err),
     rulesCard(),
     ...(MOCK ? [h('p', { class: 'note light' }, '試しモード：このPCの同じブラウザのタブどうしだけでつながります')] : []));
@@ -947,7 +1056,7 @@ function renderRoom() {
     h('div', { class: 'brand' }, APP_NAME),
     h('div', { class: 'top-r' },
       playing ? h('span', { class: 'chip' }, `第${s.set}セット ${s.round + 1}/${s.order.length}R`) : null,
-      h('span', { class: 'chip' }, `部屋 ${code}`)));
+      h('span', { class: 'chip' }, solo ? 'ソロ' : `部屋 ${code}`)));
   let body;
   if (s.phase === 'lobby') body = viewLobby();
   else if (s.phase === 'choose') body = viewChoose();
@@ -956,7 +1065,8 @@ function renderRoom() {
   else if (s.phase === 'standings') body = viewStandings();
   else if (s.phase === 'setEnd') body = viewSetEnd();
   else { renderFatal('知らない状態です'); return; }
-  appEl.replaceChildren(top, ...[body].flat(Infinity).filter(x => x != null && x !== false));
+  const quit = solo && playing ? closeRoomBtn() : null;
+  appEl.replaceChildren(top, ...[body, quit].flat(Infinity).filter(x => x != null && x !== false));
   tick();
 }
 
@@ -965,8 +1075,8 @@ function viewLobby() {
   const order = computeOrder();
   const canEdit = canDrive([]);
   const out = [];
-  out.push(banner('パドック', '全員そろったら、ゲートイン！'));
-  out.push(h('div', { class: 'card center' },
+  out.push(banner('パドック', solo ? 'コンピュータと勝負！' : '全員そろったら、ゲートイン！'));
+  if (!solo) out.push(h('div', { class: 'card center' },
     h('div', { class: 'q-label' }, '部屋のコード'),
     h('div', { class: 'bigcode' }, code),
     h('button', { class: 'btn', type: 'button', onclick: shareLink }, '招待リンクを送る'),
@@ -983,12 +1093,16 @@ function viewLobby() {
         h('div', { class: 'mline' },
           h('span', { class: `dot${isOnline(u) ? ' on' : ''}`, title: isOnline(u) ? 'つながっています' : 'つながっていません' }),
           h('span', { class: 'mname' }, nameOf(u))),
-        h('div', { class: 'rtags' }, u === room.meta.hostUid ? h('span', { class: 'tag' }, 'ホスト') : null, youTag(u))),
+        h('div', { class: 'rtags' },
+          !solo && u === room.meta.hostUid ? h('span', { class: 'tag' }, 'ホスト') : null,
+          cpuOf(u) ? h('span', { class: 'tag' }, cpuById(cpuOf(u))?.tag) : null,
+          youTag(u))),
       canEdit ? h('span', { class: 'mctl' },
-        h('button', { class: 'ib', type: 'button', disabled: i === 0, 'aria-label': '上へ', onclick: () => { const o = [...order]; [o[i - 1], o[i]] = [o[i], o[i - 1]]; setOrder(o); } }, '↑'),
-        h('button', { class: 'ib', type: 'button', disabled: i === order.length - 1, 'aria-label': '下へ', onclick: () => { const o = [...order]; [o[i + 1], o[i]] = [o[i], o[i + 1]]; setOrder(o); } }, '↓'),
+        cpuOf(u) ? null : h('button', { class: 'ib', type: 'button', disabled: i === 0, 'aria-label': '上へ', onclick: () => { const o = [...order]; [o[i - 1], o[i]] = [o[i], o[i - 1]]; setOrder(o); } }, '↑'),
+        cpuOf(u) ? null : h('button', { class: 'ib', type: 'button', disabled: i === order.length - 1, 'aria-label': '下へ', onclick: () => { const o = [...order]; [o[i + 1], o[i]] = [o[i], o[i + 1]]; setOrder(o); } }, '↓'),
         u !== me ? h('button', { class: 'ib x', type: 'button', 'aria-label': '外す', onclick: () => removePlayer(u) }, '×') : null) : null))),
     h('div', { class: 'note' }, '1番の人から順に出題します。予想の発表は、出題者の次の人から。自分のアイコンをタップすると写真を選べます'),
+    solo && CPUS.some(x => !room.players?.[x.id]) ? h('button', { class: 'btn', type: 'button', onclick: callCpu }, 'コンピュータを呼ぶ') : null,
     canEdit ? h('button', { class: 'btn sub', type: 'button', onclick: () => setOrder(shuffle(order)) }, '順番をシャッフル') : null));
 
   out.push(h('div', { class: 'card' },
@@ -1003,7 +1117,7 @@ function viewLobby() {
       out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(true) }, '続ける（点数を引き継ぐ）'));
       out.push(h('button', { class: 'btn sub', type: 'button', disabled: few, onclick: () => startSet(false) }, '最初から（0点にもどす）'));
     } else {
-      out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(false) }, few ? '2人以上で始められます' : 'ゲートイン！（ゲームを始める）'));
+      out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(false) }, few ? (solo ? 'コンピュータを呼んでください' : '2人以上で始められます') : 'ゲートイン！（ゲームを始める）'));
     }
   } else {
     out.push(h('div', { class: 'wait' }, `${nameOf(room.meta.hostUid)}さんが始めるのを待っています`));
@@ -1029,7 +1143,7 @@ function viewChoose() {
       h('button', { class: 'btn', type: 'button', disabled: picks.p.includes(null), onclick: confirmAnswer }, 'これで決定')));
   } else {
     if (!s.order.includes(me)) out.push(spectatorNote());
-    out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, 'どれを選びそうか、考えておこう', s.asker));
+    out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, cpuOf(s.asker) ? cpuById(cpuOf(s.asker))?.style : 'どれを選びそうか、考えておこう', s.asker));
     out.push(timerEl('順位を決める時間'));
     out.push(questionCard(s.q));
     if (!isOnline(s.asker) && canDrive([])) {
@@ -1059,7 +1173,7 @@ function viewGuess() {
       out.push(slots(picks.p, s.q));
       out.push(h('button', { class: 'btn sub', type: 'button', onclick: () => writeGuess(false) }, 'やり直す'));
     } else {
-      out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, '1位から順にタップして予想', s.asker));
+      out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, cpuOf(s.asker) ? cpuById(cpuOf(s.asker))?.style : '1位から順にタップして予想', s.asker));
       out.push(timerEl('予想の時間'));
       out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
       out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write) }));
@@ -1230,6 +1344,14 @@ async function boot() {
     return;
   }
   const r = (params.get('r') || '').toUpperCase();
+  if (!r && sessionStorage.getItem(SOLO_KEY)) {
+    useSoloStore();
+    const c = store.roomCode();
+    if (c) { enterRoom(c); return; }
+    solo = false;
+    store = netStore;
+    me = store.uid;
+  }
   const last = prefs.getItem('top3_last');
   for (const c of [r, last]) {
     if (!isCode(c)) continue;

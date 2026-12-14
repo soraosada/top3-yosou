@@ -41,6 +41,47 @@ function setAt(db, path, val) {
   }
 }
 
+// 1人で遊ぶとき用。通信せず、この端末の中だけに持つ（ページを読み込み直しても続きから遊べる）。
+export function createSoloStore(saveKey) {
+  let db = {};
+  try { db = JSON.parse(sessionStorage.getItem(saveKey) || '{}'); } catch { /* 壊れていたら最初から */ }
+  const watchers = new Set();
+  const save = () => {
+    try { sessionStorage.setItem(saveKey, JSON.stringify(db)); } catch { /* 保存できなくても遊べる */ }
+    setTimeout(() => { for (const w of watchers) w(); }, 0);
+  };
+  return {
+    uid: 'me',
+    kind: 'solo',
+    now: () => Date.now(),
+    roomCode: () => Object.keys(db.rooms || {})[0] || null,
+    async get(path) { return getAt(db, path); },
+    watch(path, cb) {
+      let last;
+      const w = () => {
+        const v = getAt(db, path);
+        const s = JSON.stringify(v);
+        if (s !== last) { last = s; cb(v); }
+      };
+      watchers.add(w);
+      setTimeout(w, 0);
+      return () => watchers.delete(w);
+    },
+    async update(updates) {
+      for (const [p, v] of Object.entries(updates)) setAt(db, p, v);
+      save();
+    },
+    async transaction(path, fn) {
+      const nv = fn(getAt(db, path));
+      if (nv === undefined) return { committed: false };
+      setAt(db, path, nv);
+      save();
+      return { committed: true, value: getAt(db, path) };
+    },
+    presence() { return () => {}; },
+  };
+}
+
 export function createMockStore() {
   const ch = new BroadcastChannel('top3mock');
   let uid = sessionStorage.getItem('mockuid');
