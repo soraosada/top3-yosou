@@ -1,6 +1,6 @@
 import { QUESTIONS } from './questions.js';
 import { LETTERS, HANDS, scoreGuess, decodePicks, encodePicks } from './scoring.js';
-import { CPUS, cpuById, cpuAnswer, cpuGuess } from './cpu.js';
+import { CPUS, cpuById, cpuAnswer, cpuGuess, cpuHint } from './cpu.js';
 import { createSoloStore } from './store-mock.js';
 
 // ===== 設定 =====
@@ -414,16 +414,19 @@ function runCpus() {
   };
   if (s.phase === 'choose' && cpuOf(s.asker)) {
     later(`${s.rid}|choose`, 2500, cur => {
-      const answer = encodePicks(cpuAnswer(cur.asker, cur.q));
+      const picked = cpuAnswer(cur.asker, cur.q);
+      const answer = encodePicks(picked);
+      const hint = cpuHint(cur.q, picked); // 部屋に書いて、全員に同じヒントを見せる
       const deadline = store.now() + timerSec() * 1000;
-      return txState(x => x.phase === 'choose' && x.rid === cur.rid, x => ({ ...x, phase: 'guess', deadline, cpu: { answer } }));
+      return txState(x => x.phase === 'choose' && x.rid === cur.rid, x => ({ ...x, phase: 'guess', deadline, cpu: { answer, hint } }));
     });
   }
   if (s.phase === 'guess') {
     for (const u of s.revealOrder) {
       if (!cpuOf(u) || s.cpu?.guesses?.[u]) continue;
       later(`${s.rid}|guess|${u}`, 1200 + rand(3000), cur => {
-        const g = { p: encodePicks(cpuGuess(u, cpuOf(cur.asker), cur.q)), done: true };
+        const hinted = cur.cpu?.hint ? decodePicks(cur.cpu.answer)[0] : null;
+        const g = { p: encodePicks(cpuGuess(u, cpuOf(cur.asker), cur.q, hinted)), done: true };
         return txState(x => x.phase === 'guess' && x.rid === cur.rid && !x.cpu?.guesses?.[u],
           x => ({ ...x, cpu: { ...(x.cpu || {}), guesses: { ...(x.cpu?.guesses || {}), [u]: g } } }));
       });
@@ -699,11 +702,19 @@ function timerEl(label) {
 
 function youTag(uid) { return uid === me ? h('span', { class: 'you' }, 'あなた') : null; }
 
+// コンピュータが出題者のときの「1位のヒント」（人が出題者のときは何も出さない）
+function hintEl(s) {
+  if (!s.cpu?.hint) return null;
+  return h('div', { class: 'hint' }, avatar(s.asker, 's'),
+    h('div', { class: 'hint-b' }, h('div', { class: 'hint-l' }, '1位のヒント'), h('div', { class: 'hint-t' }, s.cpu.hint)));
+}
+
 function questionCard(q, opts = {}) {
   const p = opts.picks || [null, null, null];
   return h('div', { class: 'card qcard' },
     h('div', { class: 'q-label' }, 'お題'),
     h('div', { class: 'q-title' }, q.t),
+    opts.hint || null,
     h('div', { class: 'opts' }, q.o.map((txt, i) => {
       const r = p.indexOf(i);
       const cls = `opt${r >= 0 ? ` r${r + 1}` : ''}${opts.onTap ? '' : ' ro'}`;
@@ -1031,7 +1042,7 @@ function rulesCard() {
       h('li', null, '全員の予想がいっせいに出ます。理由を話したら、出題者が正解を発表'),
       h('li', null, '出題者以外の人に、当たり方に応じて1人ずつ点が入ります。点が入るたびに、合計点のレースと順位が入れ替わります'),
       h('li', null, '1問＝1レース。全員が1回ずつ出題したら1セット終わりで、表彰式。点数は足していきます'),
-      h('li', null, '人数が足りないときは、パドックでコンピュータを足せます（合わせて6人まで）')),
+      h('li', null, '人数が足りないときは、パドックでコンピュータを足せます（合わせて6人まで）。コンピュータが出題するときは、1位のヒントが出ます')),
     h('table', { class: 'hands' }, h('tbody', null, HANDS.map(x => h('tr', null,
       h('td', { class: 'hp' }, `${x.pts}点`), h('td', { class: 'hn' }, x.hand), h('td', null, x.desc))))),
     h('p', { class: 'note' }, 'いくつも当てはまるときは、一番高い点だけをもらいます。例：正解が A・G・C で予想が A・C・E なら、プクプクの2点（1位のAでタンの1点にも当たるが、高いほう）'));
@@ -1240,7 +1251,7 @@ function viewGuess() {
       out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, cpuOf(s.asker) ? cpuById(s.asker).style : '1位から順にタップして予想', s.asker));
       out.push(timerEl('予想の時間'));
       out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
-      out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write) }));
+      out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write), hint: hintEl(s) }));
       out.push(h('button', { class: 'btn big', type: 'button', disabled: picks.p.includes(null), onclick: () => writeGuess(true) }, 'これで提出'));
     }
   } else if (s.asker === me) {
@@ -1251,7 +1262,7 @@ function viewGuess() {
   } else {
     out.push(spectatorNote());
     out.push(timerEl('予想の時間'));
-    out.push(questionCard(s.q));
+    out.push(questionCard(s.q, { hint: hintEl(s) }));
   }
   out.push(progressCard(s.revealOrder, gs));
   return out;
@@ -1268,6 +1279,7 @@ function viewReveal() {
   const EACH = 850;     // 1人あたりの間
   const out = [];
   out.push(banner(shown ? '正解発表！' : 'みんなの予想、オープン！', s.q.t));
+  if (s.cpu?.hint) out.push(hintEl(s));
 
   out.push(h('div', { class: `card pcard ans${shown ? ' open' : ''}` },
     pickRow(s.asker, shown ? ans : [null, null, null], s.q, { hidden: !shown, medal: shown, left: h('span', { class: 'tag' }, '出題者') })));
