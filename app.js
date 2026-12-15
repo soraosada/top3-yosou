@@ -31,7 +31,9 @@ let picks = { key: null, p: [null, null, null] };
 let beepKey = null;
 let beepLast = null;
 let closeTried = { rid: null, at: 0 };
-let animKey = null;
+let flow = { key: null, t0: 0 };                      // 発表の動きの始まり（途中で描き直しても続きから動かす）
+let standAnim = null;                                 // 動いている途中の順位表（描き直しで止めない）
+let viewKey = null;
 let closeArmed = false;
 let wakeLock = null;
 let netStore = null;                                  // 1人で遊ぶあいだ、通信する方の保存先をよけておく
@@ -195,7 +197,7 @@ function avatarEl(icon, size = 'm') {
 
 function avatar(uid, size = 'm') {
   const p = room?.players?.[uid];
-  const cpu = p?.cpu && cpuById(p.cpu);
+  const cpu = cpuById(uid);
   return cpu
     ? h('span', { class: `av ${size} cpu ${cpu.id}`, 'aria-hidden': 'true' }, cpu.face)
     : avatarEl(p?.icon, size);
@@ -251,18 +253,27 @@ const isOnline = uid => !!room?.players?.[uid]?.online;
 const nameOf = uid => room?.players?.[uid]?.name || '（抜けた人）';
 
 // 担当の人かホストが進める。担当もホストもつながっていなければ、だれでも進められる。
+// コンピュータは自分では進められないので、担当がコンピュータのときはホストの番になる。
 function canDrive(uids) {
   if (uids.includes(me) || isHost()) return true;
-  return ![...uids, room.meta?.hostUid].some(isOnline);
+  return ![...uids, room.meta?.hostUid].some(u => isOnline(u) && !cpuOf(u));
 }
+const driverName = uid => nameOf(cpuOf(uid) ? room.meta?.hostUid : uid);
 
-// 待合室での並び順：決めた順＋あとから来た人（来た順）
+// 待合室での並び順：決めた順＋あとから来た人（来た順）。
+// 定員を超えたらコンピュータが席をゆずる（後ろのコンピュータから抜く）。
 function computeOrder() {
   const ps = room.players || {};
   const base = (room.state?.order || []).filter(u => ps[u]);
   const rest = Object.keys(ps).filter(u => !base.includes(u)).sort((a, b) => ps[a].joinedAt - ps[b].joinedAt);
-  return [...base, ...rest].slice(0, MAX_PLAYERS);
+  const all = [...base, ...rest];
+  for (let i = all.length - 1; i >= 0 && all.length > MAX_PLAYERS; i--) if (cpuOf(all[i])) all.splice(i, 1);
+  return all.slice(0, MAX_PLAYERS);
 }
+
+// この回の予想と答え。人の分は本人が書いた場所から、コンピュータの分は state の中から読む。
+const guessesOf = s => ({ ...(room.rounds?.[s.rid]?.guesses || {}), ...(s.cpu?.guesses || {}) });
+const answerOf = s => s.cpu?.answer || room.rounds?.[s.rid]?.answer;
 
 // ===== 書き込み =====
 async function txState(guard, mutate) {
@@ -291,7 +302,7 @@ async function joinRoom(c, name) {
   if (!meta) throw new Error('その部屋は見つかりません。コードを確かめてください');
   const players = (await store.get(`rooms/${c}/players`)) || {};
   if (!players[me]) {
-    if (Object.keys(players).length >= MAX_PLAYERS) throw new Error('満員です（6人まで）');
+    if (Object.keys(players).filter(u => !cpuOf(u)).length >= MAX_PLAYERS) throw new Error('満員です（6人まで）');
     if (Object.values(players).some(p => p.name === name)) throw new Error('同じなまえの人がいます。少し変えてください');
   }
   await store.update({ [`rooms/${c}/players/${me}`]: playerRecord(name, players[me]?.joinedAt || store.now()) });
@@ -327,7 +338,9 @@ function exitRoom() {
   clearCpus();
   standSeen.clear();
   picks = { key: null, p: [null, null, null] };
-  animKey = null;
+  flow = { key: null, t0: 0 };
+  standAnim = null;
+  viewKey = null;
   releaseWake();
   if (solo) {
     solo = false;
@@ -341,9 +354,9 @@ function exitRoom() {
   history.replaceState(null, '', url);
 }
 
-// ===== 1人で遊ぶ（コンピュータと） =====
-const cpuOf = uid => room?.players?.[uid]?.cpu || null;
-const cpuRecord = (c, joinedAt) => ({ name: c.name, cpu: c.id, joinedAt, online: true });
+// ===== コンピュータ（1人で遊ぶとき・友達の部屋で足りない人数を埋めるとき） =====
+const cpuOf = uid => (cpuById(uid) ? uid : null);
+const cpuRecord = (c, joinedAt) => ({ name: c.name, joinedAt, online: true });
 
 function useSoloStore() {
   netStore = netStore || store;
@@ -359,7 +372,7 @@ async function startSolo(name) {
   const now = store.now();
   const [teiban, kimagure, amanoja] = CPUS;
   const players = { [me]: playerRecord(name, now) };
-  CPUS.forEach((x, i) => { players[x.id] = cpuRecord(x, now + i + 1); });
+  [teiban, kimagure, amanoja].forEach((x, i) => { players[x.id] = cpuRecord(x, now + i + 1); });
   await store.update({
     [`rooms/${c}/meta`]: { hostUid: me, createdAt: now, timerSec: 60 },
     [`rooms/${c}/players`]: players,
@@ -368,11 +381,13 @@ async function startSolo(name) {
   enterRoom(c);
 }
 
-// 抜いたコンピュータを呼び戻す
-async function callCpu() {
-  const c = CPUS.find(x => !room.players?.[x.id]);
-  if (!c) return;
-  await store.update({ [`rooms/${code}/players/${c.id}`]: cpuRecord(c, store.now()) });
+// コンピュータを n 人足す（まだいない人から順に）
+async function addCpus(n) {
+  const now = store.now();
+  const up = {};
+  CPUS.filter(x => !computeOrder().includes(x.id)).slice(0, n)
+    .forEach((x, i) => { up[`rooms/${code}/players/${x.id}`] = cpuRecord(x, now + i); });
+  await store.update(up).catch(() => toast('コンピュータを呼べませんでした'));
 }
 
 function clearCpus() {
@@ -381,33 +396,37 @@ function clearCpus() {
   cpuPlanned.clear();
 }
 
-// コンピュータの番なら、少し考えるふりをしてから進める
+// コンピュータの番なら、少し考えるふりをしてから進める。
+// 友達の部屋ではホストの端末が動かす。ホストが止まっていたら、ほかの端末が少し遅れて代わる
+// （書く前に「まだ書かれていないか」を見るので、重なっても二重にはならない）。
 function runCpus() {
   const s = room.state;
   const c = code;
+  const wait = isHost() ? 0 : 5000;
   const later = (key, ms, fn) => {
     if (cpuPlanned.has(key)) return;
     cpuPlanned.add(key);
     cpuTimers.push(setTimeout(() => {
       cpuPlanned.delete(key);
       const cur = room?.state;
-      if (code === c && cur && cur.phase === s.phase && cur.rid === s.rid) fn(cur);
-    }, ms));
+      if (code === c && cur && cur.phase === s.phase && cur.rid === s.rid) fn(cur).catch(() => {});
+    }, ms + wait));
   };
   if (s.phase === 'choose' && cpuOf(s.asker)) {
-    later(`${s.rid}|choose`, 2500, async cur => {
-      await store.update({ [`rooms/${c}/rounds/${cur.rid}/answer`]: encodePicks(cpuAnswer(cpuOf(cur.asker), cur.q)) });
+    later(`${s.rid}|choose`, 2500, cur => {
+      const answer = encodePicks(cpuAnswer(cur.asker, cur.q));
       const deadline = store.now() + timerSec() * 1000;
-      await txState(x => x.phase === 'choose' && x.rid === cur.rid, x => ({ ...x, phase: 'guess', deadline }));
+      return txState(x => x.phase === 'choose' && x.rid === cur.rid, x => ({ ...x, phase: 'guess', deadline, cpu: { answer } }));
     });
   }
   if (s.phase === 'guess') {
-    const gs = room.rounds?.[s.rid]?.guesses || {};
     for (const u of s.revealOrder) {
-      if (!cpuOf(u) || gs[u]?.done) continue;
-      later(`${s.rid}|guess|${u}`, 1200 + rand(3000), cur => store.update({
-        [`rooms/${c}/rounds/${cur.rid}/guesses/${u}`]: { p: encodePicks(cpuGuess(cpuOf(u), cpuOf(cur.asker), cur.q)), done: true },
-      }));
+      if (!cpuOf(u) || s.cpu?.guesses?.[u]) continue;
+      later(`${s.rid}|guess|${u}`, 1200 + rand(3000), cur => {
+        const g = { p: encodePicks(cpuGuess(u, cpuOf(cur.asker), cur.q)), done: true };
+        return txState(x => x.phase === 'guess' && x.rid === cur.rid && !x.cpu?.guesses?.[u],
+          x => ({ ...x, cpu: { ...(x.cpu || {}), guesses: { ...(x.cpu?.guesses || {}), [u]: g } } }));
+      });
     }
   }
 }
@@ -451,12 +470,15 @@ async function startSet(keep) {
     const used = resetUsed ? {} : { ...(c.used || {}) };
     const q = deck[0];
     used[q.id] = true;
+    const totals = keep ? { ...(c.totals || {}) } : {};
+    for (const u of Object.keys(totals)) if (cpuOf(u) && !order.includes(u)) delete totals[u]; // 抜けたコンピュータの点は消す
     const n = {
       ...c, phase: 'choose', set, round: 0, order, rid: `${set}-0`, asker: order[0], q, ptr: 1, used,
       revealOrder: rotateAfter(order, 0), step: 0, deadline: now + sec * 1000,
-      totals: keep ? (c.totals || {}) : {},
+      totals,
     };
     delete n.gains;
+    delete n.cpu;
     return n;
   });
 }
@@ -475,6 +497,7 @@ function advanceRound(c, deck, now, sec) {
     revealOrder: rotateAfter(c.order, r), step: 0, deadline: now + sec * 1000,
   };
   delete n.gains;
+  delete n.cpu;
   return n;
 }
 
@@ -534,30 +557,27 @@ function tryCloseGuess() {
 
 function computeGains() {
   const s = room.state;
-  const r = room.rounds?.[s.rid] || {};
-  const ans = decodePicks(r.answer);
+  const gs = guessesOf(s);
+  const ans = decodePicks(answerOf(s));
   const gains = {};
   for (const u of s.revealOrder) {
-    const g = r.guesses?.[u];
-    gains[u] = g ? scoreGuess(ans, decodePicks(g.p)) : { pts: 0, hand: '未提出' };
+    gains[u] = gs[u] ? scoreGuess(ans, decodePicks(gs[u].p)) : { pts: 0, hand: '未提出' };
   }
   return gains;
 }
 
+// 発表は2段：0＝全員の予想が出ている → 1＝答えが開いて点が入った → レースの結果へ
 async function revealNext() {
   const s = room.state;
-  const G = s.revealOrder.length;
   const step = s.step || 0;
   const rid = s.rid;
   const at = c => c.phase === 'reveal' && c.rid === rid && (c.step || 0) === step;
-  if (step < G) {
-    await txState(at, c => ({ ...c, step: step + 1 }));
-  } else if (step === G) {
+  if (step === 0) {
     const gains = computeGains();
     await txState(at, c => {
       const totals = { ...(c.totals || {}) };
       for (const [u, g] of Object.entries(gains)) totals[u] = (totals[u] || 0) + g.pts;
-      return { ...c, step: G + 1, gains, totals };
+      return { ...c, step: 1, gains, totals };
     });
   } else {
     await txState(at, c => ({ ...c, phase: 'standings' }));
@@ -599,12 +619,12 @@ function onRoom(v) {
   if (!v.state) { renderLoading('部屋を準備しています…'); return; }
   const s = v.state;
   if (s.phase === 'guess') {
-    const gs = v.rounds?.[s.rid]?.guesses || {};
+    const gs = guessesOf(s);
     const allDone = (s.revealOrder || []).every(u => gs[u]?.done);
     if (allDone || store.now() > s.deadline + 600) tryCloseGuess();
   }
   renderRoom();
-  if (solo) runCpus();
+  runCpus();
 }
 
 function tick() {
@@ -713,26 +733,42 @@ function slots(p, q, onClear) {
   }));
 }
 
-function minis(p, ans, hidden) {
-  return h('div', { class: 'minis' }, [0, 1, 2].map(k => {
+// 発表の1行：左に人、右に1〜3位。答えの行と予想の行で列がそろうので、縦に見比べられる。
+// at = 答え合わせを始める時刻（ミリ秒）。null なら答え合わせ前。
+function pickRow(uid, p, q, { ans = null, hidden = false, medal = false, gain = null, at = null, left = null } = {}) {
+  const cells = [0, 1, 2].map(k => {
     const v = p[k];
     let cls = 'mini';
+    let style = null;
     if (hidden) cls += ' back';
-    else if (ans) cls += v == null ? ' miss' : v === ans[k] ? ' ok' : ans.includes(v) ? ' part' : ' miss';
-    return h('div', { class: cls },
-      h('span', { class: 'mk' }, RANK_LABEL[k]),
-      h('span', { class: 'mv' }, hidden ? '？' : (v == null ? '－' : LETTERS[v])));
-  }));
+    else if (medal) { cls += ` medal r${k + 1}`; style = `animation-delay:${flowDelay(k * 260)}`; }
+    else if (ans) {
+      cls += ` judge ${v == null ? 'miss' : v === ans[k] ? 'ok' : ans.includes(v) ? 'part' : 'miss'}`;
+      style = `animation-delay:${flowDelay(at + k * 130)}`;
+    }
+    return h('div', { class: cls, style },
+      h('div', { class: 'mh' }, h('span', { class: 'mk' }, RANK_LABEL[k]), h('span', { class: 'mv' }, hidden ? '？' : (v == null ? '－' : LETTERS[v]))),
+      hidden ? null : h('div', { class: 'mt' }, v == null ? '（未入力）' : q.o[v]));
+  });
+  return h('div', { class: 'prow' },
+    h('div', { class: 'pl' },
+      h('div', { class: 'pl-t' }, avatar(uid, 's'),
+        gain ? h('span', { class: `ppt${gain.pts ? '' : ' zero'}`, style: `animation-delay:${flowDelay(at + 420)}` }, `+${gain.pts}`) : left),
+      h('div', { class: 'pl-n' }, nameOf(uid)),
+      gain ? h('div', { class: 'pl-h', style: `animation-delay:${flowDelay(at + 420)}` }, gain.hand) : null),
+    h('div', { class: 'minis' }, cells));
 }
 
-function rankRows(p, q, medal) {
-  return h('div', { class: 'alist' }, [0, 1, 2].map(k => {
-    const v = p[k];
-    return h('div', { class: `arow${medal ? ` r${k + 1}` : ''}` },
-      h('span', { class: 'rk' }, RANK_LABEL[k]),
-      h('span', { class: 'let' }, v != null ? LETTERS[v] : '－'),
-      h('span', { class: 'txt' }, v != null ? q.o[v] : '（未入力）'));
-  }));
+// 発表の動きは CSS の待ち時間で並べる。始まりからの経過を引くので、途中で画面を描き直しても続きから動く。
+function startFlow(key) {
+  if (flow.key === key) return false;
+  flow = { key, t0: performance.now() };
+  return true;
+}
+const flowDelay = ms => `${Math.round(ms - (performance.now() - flow.t0))}ms`;
+function flowSound(ms, fn) {
+  const key = flow.key;
+  setTimeout(() => { if (flow.key === key && room?.state?.phase === 'reveal') fn(); }, ms);
 }
 
 function progressCard(guessers, gs) {
@@ -776,6 +812,13 @@ function standingsData(s, withGain) {
   };
 }
 
+// 1回だけの動き。終わったら印を外す（付けたままだと、画面を描き直したときにもう一度動いてしまう）
+function playOnce(el, cls) {
+  if (!el) return;
+  el.classList.add(cls);
+  el.addEventListener('animationend', () => el.classList.remove(cls), { once: true });
+}
+
 function countUp(el, from, to, ms) {
   if (from === to) { el.textContent = to; return; }
   const t0 = performance.now();
@@ -787,12 +830,12 @@ function countUp(el, from, to, ms) {
   requestAnimationFrame(step);
 }
 
-// 結果の順位表。animate のときは「前の順位」から始めて、点が入り、並びが入れ替わる。
+// 結果の順位表。animate のときは「前の順位」で並べて返し、あとは playStandings が1人ずつ点を入れる。
 function rankingCard(s, { withGain = false, animate = false } = {}) {
   const d = standingsData(s, withGain);
   const ol = h('ol', { class: 'ranking' });
   const rows = new Map();
-  for (const u of d.ids) {
+  for (const u of animate ? d.prev : d.now) {
     const g = withGain ? s.gains?.[u] : null;
     const r = {
       rnum: h('span', { class: 'rnum' }),
@@ -807,77 +850,54 @@ function rankingCard(s, { withGain = false, animate = false } = {}) {
         h('div', { class: 'rtags' }, withGain && u === s.asker ? h('span', { class: 'tag' }, '出題者') : null, r.gainEl, r.moveEl)),
       h('span', { class: 'rtotal' }, r.tot, h('small', null, '点')));
     rows.set(u, r);
+    ol.append(r.li);
   }
+  ol.lastChild?.classList.add('tail');
   const setRank = (u, rank) => {
-    const r = rows.get(u);
-    r.rnum.textContent = rank;
-    r.li.className = `rrow rank${Math.min(rank, 4)}`;
+    const { li, rnum } = rows.get(u);
+    rnum.textContent = rank;
+    for (let k = 1; k <= 4; k++) li.classList.toggle(`rank${k}`, k === Math.min(rank, 4));
   };
   const setMove = (u, pop) => {
-    if (!withGain || !d.hadScore) return 0;
+    if (!withGain || !d.hadScore) return;
     const diff = d.rankBefore[u] - d.rankNow[u];
     const r = rows.get(u);
     r.moveEl.textContent = diff > 0 ? `▲${diff}` : diff < 0 ? `▼${-diff}` : '';
-    r.moveEl.className = `rmove${diff > 0 ? ' up' : diff < 0 ? ' down' : ''}${pop ? ' pop' : ''}`;
-    return diff;
+    r.moveEl.className = `rmove${diff > 0 ? ' up' : diff < 0 ? ' down' : ''}`;
+    if (pop && diff) playOnce(r.moveEl, 'pop');
   };
-
-  if (!animate) {
-    for (const u of d.now) {
-      ol.append(rows.get(u).li);
-      setRank(u, d.rankNow[u]);
-      rows.get(u).tot.textContent = d.totals[u] || 0;
-      setMove(u, false);
-    }
-    return h('div', { class: 'card' }, ol);
+  for (const u of rows.keys()) {
+    setRank(u, animate ? d.rankBefore[u] : d.rankNow[u]);
+    rows.get(u).tot.textContent = animate ? d.before[u] : d.totals[u] || 0;
+    if (animate) rows.get(u).gainEl?.classList.add('pending'); else setMove(u, false);
   }
 
-  // 前の順位で並べておく
-  for (const u of d.prev) {
-    const r = rows.get(u);
-    ol.append(r.li);
-    setRank(u, d.rankBefore[u]);
-    r.tot.textContent = d.before[u];
-    r.gainEl?.classList.add('pending');
-  }
-  // 点が入る
-  setTimeout(() => {
-    if (!ol.isConnected) return;
-    for (const u of d.ids) {
-      const r = rows.get(u);
-      if (r.gainEl) { r.gainEl.classList.remove('pending'); r.gainEl.classList.add('pop'); }
-      countUp(r.tot, d.before[u], d.totals[u] || 0, 600);
-    }
-  }, 1500);
-  // 並びが入れ替わる（いまの位置から新しい位置へすべらせる）
-  setTimeout(() => {
-    if (!ol.isConnected) return;
+  // いまの点で並べ直す（いまの位置から新しい位置へすべらせる）。要素は動かさず order で並べるので、ほかの動きが途切れない。
+  const reorder = cur => {
+    const prevAt = new Map(d.prev.map((u, i) => [u, i]));
+    const sorted = [...d.ids].sort((a, b) => cur[b] - cur[a] || prevAt.get(a) - prevAt.get(b));
+    const rank = ranksOf(sorted, cur);
     const first = new Map(d.ids.map(u => [u, rows.get(u).li.getBoundingClientRect().top]));
-    for (const u of d.now) ol.append(rows.get(u).li);
+    sorted.forEach((u, i) => {
+      const { li } = rows.get(u);
+      li.style.order = i;
+      li.classList.toggle('tail', i === sorted.length - 1);
+      li.style.transition = 'none';
+      li.style.transform = '';
+      setRank(u, rank[u]);
+    });
+    const dy = new Map(d.ids.map(u => [u, first.get(u) - rows.get(u).li.getBoundingClientRect().top]));
     let moved = false;
-    for (const u of d.ids) {
-      const r = rows.get(u);
-      setRank(u, d.rankNow[u]);
-      const diff = setMove(u, true);
-      if (diff > 0) r.li.classList.add('up');
-      const dy = first.get(u) - r.li.getBoundingClientRect().top;
-      if (dy) {
-        moved = true;
-        r.li.style.transition = 'none';
-        r.li.style.transform = `translateY(${dy}px)`;
-      }
-    }
+    for (const [u, y] of dy) if (Math.abs(y) > 1) { moved = true; rows.get(u).li.style.transform = `translateY(${y}px)`; }
     void ol.offsetHeight;
     for (const u of d.ids) {
-      const li = rows.get(u).li;
-      if (li.style.transform) {
-        li.style.transition = 'transform .8s cubic-bezier(.2, .9, .25, 1)';
-        li.style.transform = '';
-      }
+      const { li } = rows.get(u);
+      li.style.transition = 'transform .6s cubic-bezier(.2, .9, .25, 1)';
+      li.style.transform = '';
     }
-    if (moved) { beep(784, 0.09); setTimeout(() => beep(1047, 0.14), 110); }
-  }, 2300);
-  return h('div', { class: 'card' }, ol);
+    return moved;
+  };
+  return { el: h('div', { class: 'card rcard' }, ol), d, rows, reorder, setMove };
 }
 
 // コース：出題順の枠に並び、合計点のぶんだけ前に進む
@@ -886,28 +906,57 @@ function raceCard(s, animate) {
   const lanes = (s.order || []).filter(u => d.ids.includes(u));
   const scale = Math.max(6, ...lanes.map(u => d.totals[u] || 0));
   const pos = t => 5 + (t / scale) * 84;
-  const runners = [];
-  const card = h('div', { class: 'card race' },
+  const runners = new Map();
+  const el = h('div', { class: `card race${lanes.length > 4 ? ' many' : ''}` },
     h('div', { class: 'sec-title' }, 'レース展開', h('small', null, `第${s.round + 1}レースまで`)),
     lanes.map((u, i) => {
-      const from = pos(d.before[u]);
-      const to = pos(d.totals[u] || 0);
-      const runner = h('div', { class: 'runner', style: `left:${animate ? from : to}%` }, avatar(u, 's'));
-      runners.push({ runner, to, moves: from !== to });
+      const runner = h('div', { class: 'runner', style: `left:${pos(animate ? d.before[u] : d.totals[u] || 0)}%` }, avatar(u, 's'));
+      runners.set(u, runner);
       return h('div', { class: 'lane' },
         h('span', { class: `gate g${i + 1}` }, i + 1),
         h('div', { class: 'turf' }, runner));
     }));
-  if (animate) {
+  const run = (u, total) => {
+    const r = runners.get(u);
+    if (!r) return;
+    r.style.left = `${pos(total)}%`;
+    playOnce(r, 'go');
+  };
+  return { el, run };
+}
+
+// 1人ずつ点が入る → コースを進む → 順位が入れ替わる、を人の数だけつなげる。戻り値は終わるまでの時間。
+function playStandings(s, race, rank) {
+  const { d, rows } = rank;
+  const cur = { ...d.before };
+  const alive = () => rank.el.isConnected;
+  let t = 700;
+  for (const u of s.revealOrder.filter(x => rows.has(x))) {
+    const pts = s.gains?.[u]?.pts || 0;
+    const r = rows.get(u);
     setTimeout(() => {
-      if (!card.isConnected) return;
-      for (const r of runners) {
-        r.runner.style.left = `${r.to}%`;
-        if (r.moves) r.runner.classList.add('go');
-      }
-    }, 300);
+      if (!alive()) return;
+      for (const x of rows.values()) x.li.classList.remove('now');
+      r.li.classList.add('now');
+      r.gainEl?.classList.remove('pending');
+      playOnce(r.gainEl, 'pop');
+      if (!pts) return;
+      const from = cur[u];
+      cur[u] += pts;
+      countUp(r.tot, from, cur[u], 350);
+      race.run(u, cur[u]);
+      beep(523 + pts * 60, 0.12);
+    }, t);
+    if (pts) setTimeout(() => {
+      if (alive() && rank.reorder(cur)) { beep(784, 0.08); setTimeout(() => beep(1047, 0.12), 100); }
+    }, t + 420);
+    t += pts ? 1150 : 450;
   }
-  return card;
+  setTimeout(() => {
+    if (!alive()) return;
+    for (const [u, x] of rows) { x.li.classList.remove('now'); rank.setMove(u, true); }
+  }, t);
+  return t + 500;
 }
 
 // 表彰台：左から2位・1位・3位
@@ -979,9 +1028,10 @@ function rulesCard() {
     h('ol', { class: 'steps' },
       h('li', null, '出題者がお題を1枚引き、A〜Gの中から自分の1〜3位をこっそり決めます'),
       h('li', null, 'ほかの全員が、出題者の1〜3位を予想して提出します'),
-      h('li', null, '出題者の次の人から1人ずつ予想をめくり、理由も話します。最後に正解を発表'),
-      h('li', null, '出題者以外の人が、当たり方に応じて点をもらいます。1問ごとに、合計点のレースと順位の入れ替わりが見られます'),
-      h('li', null, '1問＝1レース。全員が1回ずつ出題したら1セット終わりで、表彰式。点数は足していきます')),
+      h('li', null, '全員の予想がいっせいに出ます。理由を話したら、出題者が正解を発表'),
+      h('li', null, '出題者以外の人に、当たり方に応じて1人ずつ点が入ります。点が入るたびに、合計点のレースと順位が入れ替わります'),
+      h('li', null, '1問＝1レース。全員が1回ずつ出題したら1セット終わりで、表彰式。点数は足していきます'),
+      h('li', null, '人数が足りないときは、パドックでコンピュータを足せます（合わせて6人まで）')),
     h('table', { class: 'hands' }, h('tbody', null, HANDS.map(x => h('tr', null,
       h('td', { class: 'hp' }, `${x.pts}点`), h('td', { class: 'hn' }, x.hand), h('td', null, x.desc))))),
     h('p', { class: 'note' }, 'いくつも当てはまるときは、一番高い点だけをもらいます。例：正解が A・G・C で予想が A・C・E なら、プクプクの2点（1位のAでタンの1点にも当たるが、高いほう）'));
@@ -1067,7 +1117,21 @@ function renderRoom() {
   else { renderFatal('知らない状態です'); return; }
   const quit = solo && playing ? closeRoomBtn() : null;
   appEl.replaceChildren(top, ...[body, quit].flat(Infinity).filter(x => x != null && x !== false));
+  // 場面が変わったら一番上から見せる（下の「提出」を押したまま発表を見のがさないように）
+  const vk = `${s.phase}|${s.rid}|${s.step || 0}`;
+  if (viewKey !== vk) { viewKey = vk; scrollTo(0, 0); }
   tick();
+}
+
+// 足りない人数をコンピュータで埋める（メンバーを足せるのはホストだけ）
+function cpuBlock(order) {
+  const free = MAX_PLAYERS - order.length;
+  if (!isHost() || free < 1) return null;
+  return h('div', { class: 'cpu-add' },
+    h('div', { class: 'note' }, `あと${free}人入れます。足りない分はコンピュータで遊べます${solo ? '' : '（あとから友達が来たら席をゆずります）'}`),
+    h('div', { class: free > 1 ? 'row2 even' : '' },
+      h('button', { class: 'btn sub', type: 'button', onclick: () => addCpus(1) }, '🤖 1人足す'),
+      free > 1 ? h('button', { class: 'btn sub', type: 'button', onclick: () => addCpus(free) }, `🤖 残り${free}人を埋める`) : null));
 }
 
 function viewLobby() {
@@ -1095,14 +1159,14 @@ function viewLobby() {
           h('span', { class: 'mname' }, nameOf(u))),
         h('div', { class: 'rtags' },
           !solo && u === room.meta.hostUid ? h('span', { class: 'tag' }, 'ホスト') : null,
-          cpuOf(u) ? h('span', { class: 'tag' }, cpuById(cpuOf(u))?.tag) : null,
+          cpuOf(u) ? h('span', { class: 'tag' }, cpuById(u).tag) : null,
           youTag(u))),
       canEdit ? h('span', { class: 'mctl' },
         cpuOf(u) ? null : h('button', { class: 'ib', type: 'button', disabled: i === 0, 'aria-label': '上へ', onclick: () => { const o = [...order]; [o[i - 1], o[i]] = [o[i], o[i - 1]]; setOrder(o); } }, '↑'),
         cpuOf(u) ? null : h('button', { class: 'ib', type: 'button', disabled: i === order.length - 1, 'aria-label': '下へ', onclick: () => { const o = [...order]; [o[i + 1], o[i]] = [o[i], o[i + 1]]; setOrder(o); } }, '↓'),
         u !== me ? h('button', { class: 'ib x', type: 'button', 'aria-label': '外す', onclick: () => removePlayer(u) }, '×') : null) : null))),
-    h('div', { class: 'note' }, '1番の人から順に出題します。予想の発表は、出題者の次の人から。自分のアイコンをタップすると写真を選べます'),
-    solo && CPUS.some(x => !room.players?.[x.id]) ? h('button', { class: 'btn', type: 'button', onclick: callCpu }, 'コンピュータを呼ぶ') : null,
+    h('div', { class: 'note' }, '1番の人から順に出題します。自分のアイコンをタップすると写真を選べます'),
+    cpuBlock(order),
     canEdit ? h('button', { class: 'btn sub', type: 'button', onclick: () => setOrder(shuffle(order)) }, '順番をシャッフル') : null));
 
   out.push(h('div', { class: 'card' },
@@ -1117,7 +1181,7 @@ function viewLobby() {
       out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(true) }, '続ける（点数を引き継ぐ）'));
       out.push(h('button', { class: 'btn sub', type: 'button', disabled: few, onclick: () => startSet(false) }, '最初から（0点にもどす）'));
     } else {
-      out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(false) }, few ? (solo ? 'コンピュータを呼んでください' : '2人以上で始められます') : 'ゲートイン！（ゲームを始める）'));
+      out.push(h('button', { class: 'btn big', type: 'button', disabled: few, onclick: () => startSet(false) }, few ? (solo ? 'コンピュータを足してください' : '2人以上で始められます') : 'ゲートイン！（ゲームを始める）'));
     }
   } else {
     out.push(h('div', { class: 'wait' }, `${nameOf(room.meta.hostUid)}さんが始めるのを待っています`));
@@ -1143,7 +1207,7 @@ function viewChoose() {
       h('button', { class: 'btn', type: 'button', disabled: picks.p.includes(null), onclick: confirmAnswer }, 'これで決定')));
   } else {
     if (!s.order.includes(me)) out.push(spectatorNote());
-    out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, cpuOf(s.asker) ? cpuById(cpuOf(s.asker))?.style : 'どれを選びそうか、考えておこう', s.asker));
+    out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, cpuOf(s.asker) ? cpuById(s.asker).style : 'どれを選びそうか、考えておこう', s.asker));
     out.push(timerEl('順位を決める時間'));
     out.push(questionCard(s.q));
     if (!isOnline(s.asker) && canDrive([])) {
@@ -1157,7 +1221,7 @@ function viewGuess() {
   const s = room.state;
   const rid = s.rid;
   const r = room.rounds?.[rid] || {};
-  const gs = r.guesses || {};
+  const gs = guessesOf(s);
   const timeUp = store.now() > s.deadline;
   const out = [];
   if (s.revealOrder.includes(me)) {
@@ -1173,7 +1237,7 @@ function viewGuess() {
       out.push(slots(picks.p, s.q));
       out.push(h('button', { class: 'btn sub', type: 'button', onclick: () => writeGuess(false) }, 'やり直す'));
     } else {
-      out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, cpuOf(s.asker) ? cpuById(cpuOf(s.asker))?.style : '1位から順にタップして予想', s.asker));
+      out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, cpuOf(s.asker) ? cpuById(s.asker).style : '1位から順にタップして予想', s.asker));
       out.push(timerEl('予想の時間'));
       out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
       out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write) }));
@@ -1195,33 +1259,27 @@ function viewGuess() {
 
 function viewReveal() {
   const s = room.state;
-  const r = room.rounds?.[s.rid] || {};
-  const gs = r.guesses || {};
-  const G = s.revealOrder.length;
-  const step = s.step || 0;
-  const shown = step > G;
-  const ans = decodePicks(r.answer);
-  const k = `${s.rid}:${step}`;
-  const animate = animKey !== k;
-  animKey = k;
+  const gs = guessesOf(s);
+  const shown = (s.step || 0) > 0;
+  const ans = decodePicks(answerOf(s));
+  const n = s.revealOrder.length;
+  const first = startFlow(`${code}|${s.rid}|${shown ? 1 : 0}`);
+  const JUDGE = 1300;   // 答えが開ききってから、1人目の答え合わせを始めるまで
+  const EACH = 850;     // 1人あたりの間
   const out = [];
-  out.push(banner(shown ? '正解発表！' : '予想を発表', s.q.t));
+  out.push(banner(shown ? '正解発表！' : 'みんなの予想、オープン！', s.q.t));
 
-  out.push(h('div', { class: `card ans${shown ? ' open' : ''}${shown && animate ? ' flip' : ''}` },
-    h('div', { class: 'who' }, avatar(s.asker, 's'), `出題者 ${nameOf(s.asker)}さんの答え`, youTag(s.asker)),
-    shown ? rankRows(ans, s.q, true) : minis([null, null, null], null, true)));
+  out.push(h('div', { class: `card pcard ans${shown ? ' open' : ''}` },
+    pickRow(s.asker, shown ? ans : [null, null, null], s.q, { hidden: !shown, medal: shown, left: h('span', { class: 'tag' }, '出題者') })));
 
   s.revealOrder.forEach((u, i) => {
-    const open = i < step;
-    const latest = !shown && i === step - 1;
     const p = decodePicks(gs[u]?.p);
+    const at = JUDGE + i * EACH;
     const gain = shown ? (s.gains?.[u] || { pts: 0, hand: '未提出' }) : null;
-    out.push(h('div', { class: `card gcard${latest ? ' latest' : ''}${open && animate && i === step - 1 ? ' flip' : ''}` },
-      h('div', { class: 'grow' },
-        h('div', { class: 'gname' }, avatar(u, 's'), nameOf(u), youTag(u)),
-        gain ? h('div', { class: `gain${gain.pts ? '' : ' zero'}` }, h('span', { class: 'hand' }, gain.hand), h('span', { class: 'pts' }, `+${gain.pts}`)) : null),
-      open ? (latest ? rankRows(p, s.q, false) : minis(p, shown ? ans : null)) : minis([null, null, null], null, true),
-      open && !gs[u] ? h('div', { class: 'note' }, '時間内に予想が届きませんでした') : null));
+    out.push(h('div', {
+      class: `card pcard${u === me ? ' mine' : ''}${shown ? ' spot' : ' bang'}`,
+      style: `animation-delay:${flowDelay(shown ? at : 350)}`,
+    }, pickRow(u, p, s.q, { ans: shown ? ans : null, gain, at, left: youTag(u) })));
   });
 
   if (shown) {
@@ -1231,13 +1289,17 @@ function viewReveal() {
       h('span', null, h('i', { class: 'sw miss' }), 'はずれ')));
   }
 
-  let label;
-  let drivers;
-  if (step < G) { label = `${nameOf(s.revealOrder[step])}さんの予想をめくる`; drivers = [s.asker, s.revealOrder[step]]; }
-  else if (step === G) { label = '正解を発表する'; drivers = [s.asker]; }
-  else { label = 'レースの結果を見る'; drivers = [s.asker]; }
-  if (canDrive(drivers)) out.push(h('button', { class: 'btn big', type: 'button', onclick: revealNext }, label));
-  else out.push(h('div', { class: 'wait' }, step < G ? `${nameOf(s.revealOrder[step])}さんか出題者がめくります` : `${nameOf(s.asker)}さんが進めます`));
+  if (first && !shown) flowSound(350, () => { beep(523, 0.12); beep(784, 0.2); navigator.vibrate?.(60); });
+  if (first && shown) {
+    [0, 1, 2].forEach(k => flowSound(k * 260, () => beep(587 + k * 110, 0.1)));
+    s.revealOrder.forEach((u, i) => flowSound(JUDGE + i * EACH + 420, () => {
+      const pts = s.gains?.[u]?.pts || 0;
+      beep(pts ? 523 + pts * 60 : 220, pts ? 0.14 : 0.08);
+    }));
+  }
+
+  if (canDrive([s.asker])) out.push(h('button', { class: 'btn big', type: 'button', onclick: revealNext }, shown ? 'レースの結果を見る' : '正解を発表する'));
+  else out.push(h('div', { class: 'wait' }, `${driverName(s.asker)}さんが進めます`));
   return out;
 }
 
@@ -1247,16 +1309,22 @@ function viewStandings() {
   const nextAsker = last ? null : s.order[s.round + 1];
   const out = [];
   const key = `${code}|${s.set}|${s.rid}`;
-  const animate = !REDUCED && !standSeen.has(key);
-  standSeen.add(key);
+  if (!REDUCED && !standSeen.has(key)) {
+    standSeen.add(key);
+    const race = raceCard(s, true);
+    const rank = rankingCard(s, { withGain: true, animate: true });
+    standAnim = { key, race, rank, until: performance.now() + playStandings(s, race, rank) };
+  }
+  // 動いている途中で描き直しが来ても、同じ表を置き直して続きを見せる
+  const playing = standAnim?.key === key && performance.now() < standAnim.until ? standAnim : null;
   out.push(banner(`第${s.round + 1}レース 結果`, last ? 'このセット最後のレースでした' : `次は ${nameOf(nextAsker)}さんが出題します`));
-  out.push(raceCard(s, animate));
-  out.push(rankingCard(s, { withGain: true, animate }));
-  const drivers = last ? [s.asker] : [nextAsker];
-  if (canDrive(drivers)) {
+  out.push((playing?.race || raceCard(s, false)).el);
+  out.push((playing?.rank || rankingCard(s, { withGain: true })).el);
+  const driver = last ? s.asker : nextAsker;
+  if (canDrive([driver])) {
     out.push(h('button', { class: 'btn big', type: 'button', onclick: nextRound }, last ? '表彰式へ' : `次のレースへ（${nameOf(nextAsker)}さんが出題）`));
   } else {
-    out.push(h('div', { class: 'wait' }, `${nameOf(drivers[0])}さんが進めます`));
+    out.push(h('div', { class: 'wait' }, `${driverName(driver)}さんが進めます`));
   }
   return out;
 }
@@ -1275,8 +1343,8 @@ function viewSetEnd() {
     h('div', { class: 'wname' }, best > 0 ? `${winners.map(nameOf).join('さん・')}さん` : '全員0点'),
     h('div', { class: 'note' }, best > 0 ? `${best}点でトップ！` : 'もう1セットで取り返そう'),
     podium(s)));
-  out.push(rankingCard(s));
-  const newcomers = Object.keys(room.players || {}).filter(u => !s.order.includes(u));
+  out.push(rankingCard(s).el);
+  const newcomers = Object.keys(room.players || {}).filter(u => !cpuOf(u) && !s.order.includes(u));
   if (newcomers.length) out.push(h('div', { class: 'note light' }, `次のセットから参加：${newcomers.map(nameOf).join('、')}`));
   if (canDrive([])) {
     out.push(h('div', { class: 'card' }, h('div', { class: 'sec-title' }, '制限時間'), timerToggle()));
