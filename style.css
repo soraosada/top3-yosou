@@ -223,7 +223,9 @@ body.night .btn.sub { background: rgba(255, 255, 255, .1); color: #fff; border-c
 .card .btn.sub { background: var(--soft); color: var(--soft-ink); border-color: transparent; box-shadow: none; }
 .btn.ghost { background: transparent; color: var(--fg-sub); box-shadow: none; font-weight: 800; font-size: 15px; min-height: 44px; }
 body.night .btn.ghost { background: transparent; color: var(--fg-sub); box-shadow: none; }
-.btn.ghost.danger { color: #e0456f; }
+.btn.ghost.danger, .btn.sub.danger { color: #e0456f; }
+.btn.skip { margin: 0 0 12px; }
+.quit { margin-top: 18px; padding-top: 4px; border-top: 1px dashed var(--line); } /* 遊んでいる途中で「やめる」ボタン（押し間違えないよう一番下に離して置く） */
 body.night .btn.ghost.danger { color: #ffb1c4; }
 .row2 { display: grid; grid-template-columns: 1fr 1.4fr; gap: 10px; }
 .row2.even { grid-template-columns: 1fr 1fr; }
@@ -276,6 +278,34 @@ body.night .btn.ghost.danger { color: #ffb1c4; }
 .timer.warn .tfill { background: linear-gradient(90deg, #ffd76b, #f6a816); }
 .timer.warn .tnum { color: #e08a00; }
 .timer.over .tnum { color: #e0456f; }
+
+/* ---- 選ぶ画面の下に残る帯（残り時間と決めるボタン）。一番下まで送ると、お題カードの下におさまる ---- */
+.dock {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: grid;
+  grid-template-columns: 58px 1fr;
+  align-items: center;
+  gap: 10px;
+  margin: 0 -14px 14px;
+  padding: 16px 14px calc(12px + env(safe-area-inset-bottom));
+  background: #fff;
+  border-radius: 18px 18px 0 0;
+  box-shadow: 0 -6px 20px rgba(120, 92, 190, .2);
+  overflow: hidden;
+}
+.dock.two { grid-template-columns: 58px 1fr 1.3fr; gap: 8px; }
+.dock .btn { margin-top: 0; min-height: 50px; }
+.dock .btn.sub { font-size: 14px; padding: 8px 6px; }
+.dock .timer { margin: 0; text-align: center; }
+.dock .tlab { display: block; font-size: 11px; font-weight: 800; line-height: 1.2; color: var(--fg-sub); }
+.dock .tnum { display: block; line-height: 1.2; white-space: nowrap; }
+.dock .timer.over .tnum { font-size: 14px; }
+.dock .timer.over .tlab { display: none; } /* 「残り 時間切れ」とならないように */
+.dock .tbar { position: absolute; left: 0; right: 0; top: 0; height: 6px; border-radius: 0; background: var(--line); }
+.dock .tfill { border-radius: 0; }
+body:has(.dock) #toast { bottom: calc(96px + env(safe-area-inset-bottom)); } /* お知らせが帯のボタンに重ならないように */
 
 /* ---- 1〜3位の枠 ---- */
 .slots { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 0 0 12px; }
@@ -346,8 +376,11 @@ body.night .btn.ghost.danger { color: #ffb1c4; }
 button.opt:active { transform: scale(.985); }
 
 /* ---- 提出の進み ---- */
-.prog { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 10px; }
-.prog li { display: flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 700; }
+.prog { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.prog li { display: flex; align-items: center; gap: 5px; color: var(--muted); font-weight: 700; }
+/* 「あなた」は名前の下に置く（横に並べると、3文字の名前でも折れてしまう） */
+.pname { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.25; overflow-wrap: anywhere; text-wrap: balance; }
+.pname .you { display: block; width: fit-content; font-size: 10px; margin-top: 1px; }
 .prog li.ok { color: var(--ink); font-weight: 800; }
 .prog .av { opacity: .55; }
 .prog li.ok .av { opacity: 1; }

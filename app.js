@@ -34,7 +34,8 @@ let closeTried = { rid: null, at: 0 };
 let flow = { key: null, t0: 0 };                      // 発表の動きの始まり（途中で描き直しても続きから動かす）
 let standAnim = null;                                 // 動いている途中の順位表（描き直しで止めない）
 let viewKey = null;
-let closeArmed = false;
+let armed = null;                                     // 2回押しで動くボタンのうち、1回目を押したもの
+let rulesOpen = false;                                // 「あそびかた」を開いているか（画面を描き直しても閉じない）
 let wakeLock = null;
 let netStore = null;                                  // 1人で遊ぶあいだ、通信する方の保存先をよけておく
 let solo = false;
@@ -291,6 +292,8 @@ async function createRoom(name) {
     if (!r.committed) continue;
     await store.update({ [`rooms/${c}/players/${me}`]: playerRecord(name, store.now()) });
     await store.update({ [`rooms/${c}/state`]: { phase: 'lobby', set: 0, round: 0, order: [me], ptr: 0 } });
+    saveHosted([...hostedRooms(), prefs.getItem('top3_last'), c].filter(isCode));
+    tidyRooms(c);
     enterRoom(c);
     return;
   }
@@ -309,18 +312,51 @@ async function joinRoom(c, name) {
   enterRoom(c);
 }
 
+// ===== 前の部屋の片付け（友達の名前と写真を残したままにしない） =====
+// 部屋を消せるのは作った人だけなので、作った部屋のコードをこの端末で覚えておき、次の部屋を作ったときに前の分を消す。
+// 時間がたっただけでは消さない（早めに配った招待リンクや、いつもの部屋が使えなくなるため）。
+function hostedRooms() {
+  try {
+    const a = JSON.parse(prefs.getItem('top3_hosted') || '[]');
+    return Array.isArray(a) ? a.filter(isCode) : [];
+  } catch { return []; }
+}
+
+function saveHosted(list) {
+  const a = [...new Set(list)];
+  if (a.length) prefs.setItem('top3_hosted', JSON.stringify(a)); else prefs.removeItem('top3_hosted');
+}
+
+// 覚えている部屋のうち、keep（いま作った部屋）以外を消す。ほかの人が作った部屋は、覚え書きから外すだけ
+async function tidyRooms(keep) {
+  const [net, uid] = [store, me];                      // 途中で1人用に切り替わっても、通信する方を使い続ける
+  for (const c of hostedRooms()) {
+    if (c === keep) continue;
+    try {
+      if (await net.get(`rooms/${c}/meta/hostUid`) === uid) await net.update({ [`rooms/${c}`]: null });
+      saveHosted(hostedRooms().filter(x => x !== c));
+    } catch { /* つながらなければ覚えたままにして、次に部屋を作ったときにもう一度試す */ }
+  }
+}
+
 function playerRecord(name, joinedAt) {
   const icon = myIcon();
   return icon ? { name, joinedAt, online: true, icon } : { name, joinedAt, online: true };
 }
 
+// アドレスの ?r= をいまの部屋に合わせる（読み込み直しても同じ部屋に戻れるように）
+function urlRoom(c) {
+  const url = new URL(location.href);
+  if (c) url.searchParams.set('r', c); else url.searchParams.delete('r');
+  history.replaceState(null, '', url);
+}
+
 function enterRoom(c) {
   code = c;
+  rulesOpen = false;
   if (!solo) {
     prefs.setItem('top3_last', c);
-    const url = new URL(location.href);
-    url.searchParams.set('r', c);
-    history.replaceState(null, '', url);
+    urlRoom(c);
   }
   unpresence = store.presence(`rooms/${c}/players/${me}/online`);
   unwatch = store.watch(`rooms/${c}`, onRoom);
@@ -349,9 +385,7 @@ function exitRoom() {
     me = store.uid;
     return;
   }
-  const url = new URL(location.href);
-  url.searchParams.delete('r');
-  history.replaceState(null, '', url);
+  urlRoom(null);
 }
 
 // ===== コンピュータ（1人で遊ぶとき・友達の部屋で足りない人数を埋めるとき） =====
@@ -444,7 +478,9 @@ async function leaveRoom() {
 
 async function closeRoom() {
   const c = code;
-  await store.update({ [`rooms/${c}`]: null }).catch(() => toast('閉じられませんでした'));
+  await store.update({ [`rooms/${c}`]: null })
+    .then(() => saveHosted(hostedRooms().filter(x => x !== c)))
+    .catch(() => toast('閉じられませんでした'));
 }
 
 async function setOrder(order) {
@@ -482,6 +518,7 @@ async function startSet(keep) {
     };
     delete n.gains;
     delete n.cpu;
+    delete n.early;
     return n;
   });
 }
@@ -588,7 +625,23 @@ async function revealNext() {
 }
 
 async function toLobby() {
-  await txState(c => c.phase === 'setEnd', c => ({ ...c, phase: 'lobby' }));
+  await txState(c => c.phase === 'setEnd', c => { const n = { ...c, phase: 'lobby' }; delete n.early; return n; });
+}
+
+// 途中でやめる：それまでに終わったレースの点で表彰式へ。1レースも終わっていなければパドックへもどす。
+// 点は「答えが開いた時（reveal の step 1）」に足されているので、その回までを終わったレースに数える。
+async function endEarly() {
+  const ok = await txState(c => PLAY_PHASES.includes(c.phase), c => {
+    const scored = c.phase === 'standings' || (c.phase === 'reveal' && (c.step || 0) >= 1);
+    const done = (c.round || 0) + (scored ? 1 : 0);
+    const n = { ...c, phase: done > 0 ? 'setEnd' : 'lobby', early: done };
+    if (done === 0) { n.set = Math.max(0, (c.set || 1) - 1); delete n.early; }
+    delete n.gains;
+    delete n.cpu;
+    delete n.deadline;
+    return n;
+  });
+  if (!ok) toast('やめられませんでした。もう一度押してください');
 }
 
 async function shareLink() {
@@ -700,6 +753,15 @@ function timerEl(label) {
     h('div', { class: 'tbar' }, h('div', { class: 'tfill' })));
 }
 
+// 選ぶ画面の下に残る帯：残り時間と決めるボタン（選択肢が長くても、いつも両方見える）
+function dock(...btns) {
+  return h('div', { class: `dock${btns.length > 1 ? ' two' : ''}` },
+    h('div', { class: 'timer', id: 'timer' },
+      h('div', { class: 'tbar' }, h('div', { class: 'tfill' })),
+      h('span', { class: 'tlab' }, '残り'), h('span', { class: 'tnum' }, '')),
+    btns);
+}
+
 function youTag(uid) { return uid === me ? h('span', { class: 'you' }, 'あなた') : null; }
 
 // コンピュータが出題者のときの「1位のヒント」（人が出題者のときは何も出さない）
@@ -788,7 +850,7 @@ function progressCard(guessers, gs) {
     h('div', { class: 'sec-title' }, `提出 ${done}/${guessers.length}人`),
     h('ul', { class: 'prog' }, guessers.map(u => h('li', { class: gs[u]?.done ? 'ok' : '' },
       avatar(u, 's'),
-      h('span', { class: 'pname' }, nameOf(u)), youTag(u),
+      h('span', { class: 'pname' }, nameOf(u), youTag(u)),
       h('span', { class: 'pmark' }, gs[u]?.done ? '✓' : '…')))));
 }
 
@@ -994,22 +1056,37 @@ function timerToggle() {
   }, sec === 60 ? '1分' : '30秒')));
 }
 
-function closeRoomBtn() {
+// 押し間違えると困るボタン：1回目で文が変わり、3秒のうちにもう一度押したら動く
+function twoStepBtn(key, label, again, fn, cls = 'ghost') {
   return h('button', {
-    class: `btn ghost${closeArmed ? ' danger' : ''}`, type: 'button',
+    class: `btn ${cls}${armed === key ? ' danger' : ''}`, type: 'button',
     onclick: () => {
-      if (!closeArmed) {
-        closeArmed = true;
+      if (armed !== key) {
+        armed = key;
         renderRoom();
-        setTimeout(() => { closeArmed = false; if (room) renderRoom(); }, 3000);
+        setTimeout(() => { if (armed === key) { armed = null; if (room) renderRoom(); } }, 3000);
         return;
       }
-      closeArmed = false;
-      closeRoom();
+      armed = null;
+      fn();
     },
-  }, solo
-    ? (closeArmed ? 'もう一度押すとやめます' : 'やめてホームにもどる')
-    : (closeArmed ? 'もう一度押すと部屋を閉じます' : '部屋を閉じる'));
+  }, armed === key ? again : label);
+}
+
+const closeRoomBtn = () => (solo
+  ? twoStepBtn('close', 'やめてホームにもどる', 'もう一度押すとやめます', closeRoom)
+  : twoStepBtn('close', '部屋を閉じる', 'もう一度押すと部屋を閉じます', closeRoom));
+
+// 遊んでいる途中の画面の一番下に出す「途中でやめる」ボタン
+function quitButtons(s) {
+  const out = [];
+  const lastDone = s.phase === 'standings' && s.round + 1 >= s.order.length; // もう「表彰式へ」が出ている
+  if (canDrive([]) && !lastDone) {
+    out.push(twoStepBtn('early', 'ここでやめて表彰式へ', 'もう一度押すと、今までの点で表彰式へ', endEarly));
+  }
+  if (solo) out.push(closeRoomBtn());
+  else if (!isHost()) out.push(twoStepBtn('leave', '部屋から出る', 'もう一度押すと部屋から出ます', leaveRoom));
+  return out.length ? h('div', { class: 'quit' }, out) : null;
 }
 
 function spectatorNote() {
@@ -1034,7 +1111,7 @@ function renderFatal(msg) {
 }
 
 function rulesCard() {
-  return h('details', { class: 'card rules' },
+  return h('details', { class: 'card rules', open: rulesOpen, ontoggle: e => { rulesOpen = e.target.open; } },
     h('summary', null, 'あそびかたと点数'),
     h('ol', { class: 'steps' },
       h('li', null, '出題者がお題を1枚引き、A〜Gの中から自分の1〜3位をこっそり決めます'),
@@ -1126,7 +1203,7 @@ function renderRoom() {
   else if (s.phase === 'standings') body = viewStandings();
   else if (s.phase === 'setEnd') body = viewSetEnd();
   else { renderFatal('知らない状態です'); return; }
-  const quit = solo && playing ? closeRoomBtn() : null;
+  const quit = playing ? quitButtons(s) : null;
   appEl.replaceChildren(top, ...[body, quit].flat(Infinity).filter(x => x != null && x !== false));
   // 場面が変わったら一番上から見せる（下の「提出」を押したまま発表を見のがさないように）
   const vk = `${s.phase}|${s.rid}|${s.step || 0}`;
@@ -1180,6 +1257,8 @@ function viewLobby() {
     cpuBlock(order),
     canEdit ? h('button', { class: 'btn sub', type: 'button', onclick: () => setOrder(shuffle(order)) }, '順番をシャッフル') : null));
 
+  out.push(rulesCard());
+
   out.push(h('div', { class: 'card' },
     h('div', { class: 'sec-title' }, '制限時間'),
     timerToggle(),
@@ -1209,21 +1288,21 @@ function viewChoose() {
   if (s.asker === me) {
     syncPicks(room.rounds?.[rid]?.answer);
     const write = str => store.update({ [`rooms/${code}/rounds/${rid}/answer`]: str }).catch(() => toast('送れませんでした'));
-    out.push(banner('あなたが出題者です', '自分の1〜3位を、1位から順にタップ', me));
-    out.push(timerEl(timeUp ? '時間です！決まったら「これで決定」' : '順位を決める時間'));
+    out.push(banner('あなたが出題者です', timeUp ? '時間です！決まったら「これで決定」' : '自分の1〜3位を、1位から順にタップ', me));
     out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
     out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write) }));
-    out.push(h('div', { class: 'row2' },
+    out.push(dock(
       h('button', { class: 'btn sub', type: 'button', onclick: redraw }, 'お題を変える'),
       h('button', { class: 'btn', type: 'button', disabled: picks.p.includes(null), onclick: confirmAnswer }, 'これで決定')));
   } else {
     if (!s.order.includes(me)) out.push(spectatorNote());
     out.push(banner(`${nameOf(s.asker)}さんが順位を決めています`, cpuOf(s.asker) ? cpuById(s.asker).style : 'どれを選びそうか、考えておこう', s.asker));
     out.push(timerEl('順位を決める時間'));
-    out.push(questionCard(s.q));
-    if (!isOnline(s.asker) && canDrive([])) {
-      out.push(h('button', { class: 'btn ghost', type: 'button', onclick: nextRound }, `${nameOf(s.asker)}さんの番をとばす`));
+    // 出題者がいなくなったとき・時間が切れても決めないときは、ホストが次に進められる（ホストが出題者なら、ほかの人が進められる）
+    if ((!isOnline(s.asker) || timeUp) && !cpuOf(s.asker) && (s.asker === room.meta?.hostUid || canDrive([]))) {
+      out.push(twoStepBtn(`skip|${rid}`, `${nameOf(s.asker)}さんの番をとばす`, 'もう一度押すと次の人に進みます', nextRound, 'sub skip'));
     }
+    out.push(questionCard(s.q));
   }
   return out;
 }
@@ -1249,10 +1328,9 @@ function viewGuess() {
       out.push(h('button', { class: 'btn sub', type: 'button', onclick: () => writeGuess(false) }, 'やり直す'));
     } else {
       out.push(banner(`${nameOf(s.asker)}さんの1〜3位は？`, cpuOf(s.asker) ? cpuById(s.asker).style : '1位から順にタップして予想', s.asker));
-      out.push(timerEl('予想の時間'));
       out.push(slots(picks.p, s.q, k => tapSlot(k, write)));
       out.push(questionCard(s.q, { picks: picks.p, onTap: i => tapOption(i, write), hint: hintEl(s) }));
-      out.push(h('button', { class: 'btn big', type: 'button', disabled: picks.p.includes(null), onclick: () => writeGuess(true) }, 'これで提出'));
+      out.push(dock(h('button', { class: 'btn', type: 'button', disabled: picks.p.includes(null), onclick: () => writeGuess(true) }, 'これで提出')));
     }
   } else if (s.asker === me) {
     syncPicks(r.answer);
@@ -1348,7 +1426,7 @@ function viewSetEnd() {
   const best = Math.max(0, ...ids.map(u => totals[u] || 0));
   const winners = ids.filter(u => (totals[u] || 0) === best);
   const out = [];
-  out.push(banner('表彰式', `第${s.set}セット おつかれさま！`));
+  out.push(banner('表彰式', s.early ? `第${s.set}セット（${s.early}レースで終了）おつかれさま！` : `第${s.set}セット おつかれさま！`));
   out.push(h('div', { class: 'card win' },
     h('div', { class: 'fireworks', 'aria-hidden': 'true' }, [1, 2, 3, 4, 5, 6].map(i => h('i', { class: `fw f${i}` }))),
     h('div', { class: 'win-label' }, best > 0 ? '優勝' : '引き分け'),
@@ -1432,12 +1510,10 @@ async function boot() {
     store = netStore;
     me = store.uid;
   }
-  const last = prefs.getItem('top3_last');
-  for (const c of [r, last]) {
-    if (!isCode(c)) continue;
-    const p = await store.get(`rooms/${c}/players/${me}`).catch(() => null);
-    if (p) { enterRoom(c); return; }
-  }
+  // 招待リンクで来たときは、その部屋だけを見る（前の部屋が残っていても、そちらには入らない）。リンクなしなら前の部屋の続きに戻る
+  const c = isCode(r) ? r : prefs.getItem('top3_last');
+  const p = isCode(c) ? await store.get(`rooms/${c}/players/${me}`).catch(() => null) : null;
+  if (p) { enterRoom(c); return; }
   renderHome(isCode(r) ? r : '');
 }
 
