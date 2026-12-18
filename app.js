@@ -357,6 +357,7 @@ function enterRoom(c) {
   if (!solo) {
     prefs.setItem('top3_last', c);
     urlRoom(c);
+    forgetLeft();
   }
   unpresence = store.presence(`rooms/${c}/players/${me}/online`);
   unwatch = store.watch(`rooms/${c}`, onRoom);
@@ -468,12 +469,36 @@ function runCpus() {
   }
 }
 
+// レースの途中で抜けた部屋は覚えておき、ホームに「さっきの部屋にもどる」を出す（順番に名前が残っているので同じ席・同じ点で戻れる）。
+// 遊ぶ前（パドック）や表彰式で出たときは覚えない。
+const LEFT_KEY = 'top3_left';
+function leftRoom() {
+  try {
+    const v = JSON.parse(prefs.getItem(LEFT_KEY) || 'null');
+    return v && isCode(v.code) ? v : null;
+  } catch { return null; }
+}
+const forgetLeft = () => prefs.removeItem(LEFT_KEY);
+
 async function leaveRoom() {
   const c = code;
+  const midGame = PLAY_PHASES.includes(room?.state?.phase) && (room.state.order || []).includes(me);
   exitRoom();
   prefs.removeItem('top3_last');
+  if (midGame) prefs.setItem(LEFT_KEY, JSON.stringify({ code: c, at: Date.now() })); else forgetLeft();
   await store.update({ [`rooms/${c}/players/${me}`]: null }).catch(() => {});
   renderHome('', '部屋から出ました');
+}
+
+async function rejoinLeft(name) {
+  const v = leftRoom();
+  if (!v) return;
+  try {
+    await joinRoom(v.code, name);
+  } catch (e) {
+    if (/見つかりません/.test(e.message || '')) { forgetLeft(); throw new Error('さっきの部屋はもう閉じられています'); }
+    throw e;
+  }
 }
 
 async function closeRoom() {
@@ -1144,7 +1169,9 @@ function renderHome(prefill = '', msg = '') {
     err.textContent = '';
     try { await fn(); } catch (e) { err.textContent = e.message || 'うまくいきませんでした'; } finally { btn.disabled = false; }
   };
-  const btnCreate = h('button', { class: `btn${prefill ? ' sub' : ''}`, type: 'button', onclick: () => {
+  // レースの途中で抜けた部屋があれば、一番上にもどる道を出す（招待リンクで別の部屋に来たときは出さない）
+  const left = prefill ? null : leftRoom();
+  const btnCreate = h('button', { class: `btn${prefill || left ? ' sub' : ''}`, type: 'button', onclick: () => {
     const n = getName();
     if (n) run(btnCreate, () => createRoom(n));
   } }, '部屋を作る');
@@ -1162,6 +1189,16 @@ function renderHome(prefill = '', msg = '') {
   } }, 'コンピュータと遊ぶ');
   const soloBlock = [h('label', { class: 'lab' }, '1人で遊ぶ'), btnSolo];
 
+  const btnBack = left ? h('button', { class: 'btn', type: 'button', onclick: () => {
+    const n = getName();
+    if (n) run(btnBack, () => rejoinLeft(n));
+  } }, `さっきの部屋にもどる（${left.code}）`) : null;
+  const backBlock = left ? [
+    h('label', { class: 'lab' }, '途中で抜けた部屋'), btnBack,
+    h('div', { class: 'note' }, '同じ席・同じ点数で続きから入れます'),
+    h('button', { class: 'btn ghost', type: 'button', onclick: () => { forgetLeft(); renderHome(); } }, 'もどらない'),
+    h('div', { class: 'gap' })] : [];
+
   const joinBlock = [h('label', { class: 'lab' }, '友達の部屋に入る'), codeIn, btnJoin];
   const createBlock = [h('label', { class: 'lab' }, '自分が部屋を作る'), btnCreate];
 
@@ -1177,6 +1214,7 @@ function renderHome(prefill = '', msg = '') {
       h('div', { class: 'gap' }),
       h('label', { class: 'lab' }, 'あなたのなまえ'), nameIn,
       h('div', { class: 'gap' }),
+      ...backBlock,
       ...(prefill ? [...joinBlock, h('div', { class: 'gap' }), ...createBlock] : [...createBlock, h('div', { class: 'gap' }), ...joinBlock]),
       h('div', { class: 'gap' }),
       ...soloBlock,
