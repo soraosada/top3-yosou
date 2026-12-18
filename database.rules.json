@@ -48,6 +48,21 @@
         },
         "$other": { ".validate": false }
       }
+    },
+    "chats": {
+      "$code": {
+        ".read": "auth != null && root.child('rooms').child($code).child('players').child(auth.uid).exists()",
+        ".write": "auth != null && !newData.exists() && (root.child('rooms').child($code).child('meta/hostUid').val() === auth.uid || !root.child('rooms').child($code).exists())",
+        "$mid": {
+          ".write": "auth != null && $mid.matches(/^[a-z0-9]{6,24}$/) && ((!data.exists() && newData.exists() && root.child('rooms').child($code).child('players').child(auth.uid).exists()) || (data.exists() && !newData.exists() && root.child('rooms').child($code).child('meta/hostUid').val() === auth.uid))",
+          ".validate": "newData.hasChildren(['u', 'n', 't', 'at'])",
+          "u": { ".validate": "newData.val() === auth.uid" },
+          "n": { ".validate": "newData.isString() && newData.val() === root.child('rooms').child($code).child('players').child(auth.uid).child('name').val()" },
+          "t": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 60" },
+          "at": { ".validate": "newData.isNumber() && newData.val() <= now + 10000 && newData.val() >= now - 60000" },
+          "$other": { ".validate": false }
+        }
+      }
     }
   }
 }

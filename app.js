@@ -2,6 +2,7 @@ import { QUESTIONS } from './questions.js';
 import { LETTERS, HANDS, scoreGuess, decodePicks, encodePicks } from './scoring.js';
 import { CPUS, cpuById, cpuAnswer, cpuGuess, cpuHint } from './cpu.js';
 import { createSoloStore } from './store-mock.js';
+import { createChat } from './chat.js';
 
 // ===== 設定 =====
 const params = new URLSearchParams(location.search);
@@ -253,6 +254,12 @@ const isHost = () => room?.meta?.hostUid === me;
 const isOnline = uid => !!room?.players?.[uid]?.online;
 const nameOf = uid => room?.players?.[uid]?.name || '（抜けた人）';
 
+// 部屋のチャット（中身は chat.js。友達と遊ぶ部屋だけで出す）
+const chat = createChat({
+  h, prefs, toast, avatar,
+  store: () => store, me: () => me, code: () => code, room: () => room, isHost: () => isHost(),
+});
+
 // 担当の人かホストが進める。担当もホストもつながっていなければ、だれでも進められる。
 // コンピュータは自分では進められないので、担当がコンピュータのときはホストの番になる。
 function canDrive(uids) {
@@ -333,7 +340,7 @@ async function tidyRooms(keep) {
   for (const c of hostedRooms()) {
     if (c === keep) continue;
     try {
-      if (await net.get(`rooms/${c}/meta/hostUid`) === uid) await net.update({ [`rooms/${c}`]: null });
+      if (await net.get(`rooms/${c}/meta/hostUid`) === uid) await net.update({ [`rooms/${c}`]: null, [`chats/${c}`]: null });
       saveHosted(hostedRooms().filter(x => x !== c));
     } catch { /* つながらなければ覚えたままにして、次に部屋を作ったときにもう一度試す */ }
   }
@@ -359,6 +366,7 @@ function enterRoom(c) {
     urlRoom(c);
     forgetLeft();
   }
+  if (!solo) chat.show(c);
   unpresence = store.presence(`rooms/${c}/players/${me}/online`);
   unwatch = store.watch(`rooms/${c}`, onRoom);
   requestWake();
@@ -378,6 +386,7 @@ function exitRoom() {
   flow = { key: null, t0: 0 };
   standAnim = null;
   viewKey = null;
+  chat.hide();
   releaseWake();
   if (solo) {
     solo = false;
@@ -503,7 +512,7 @@ async function rejoinLeft(name) {
 
 async function closeRoom() {
   const c = code;
-  await store.update({ [`rooms/${c}`]: null })
+  await store.update({ [`rooms/${c}`]: null, [`chats/${c}`]: null })   // チャットも一緒に消す（1回の書き込みで）
     .then(() => saveHosted(hostedRooms().filter(x => x !== c)))
     .catch(() => toast('閉じられませんでした'));
 }
@@ -697,6 +706,7 @@ function onRoom(v) {
     renderHome('', '部屋から外れました');
     return;
   }
+  chat.refresh();
   if (!v.state) { renderLoading('部屋を準備しています…'); return; }
   const s = v.state;
   if (s.phase === 'guess') {

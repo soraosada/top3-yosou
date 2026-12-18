@@ -650,13 +650,124 @@ dialog::backdrop { background: rgba(40, 30, 90, .45); }
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 
+/* ---- チャット（遊ぶ画面の外に置く。右下の💬で開く） ---- */
+body.has-chat #app { padding-bottom: calc(84px + env(safe-area-inset-bottom)); } /* 一番下のボタンが💬の下に隠れないように */
+.chat-fab {
+  position: fixed;
+  right: max(14px, calc(50vw - 246px));
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  z-index: 8;
+  width: 54px;
+  height: 54px;
+  border-radius: 50%;
+  border: 0;
+  background: #fff;
+  box-shadow: 0 6px 18px rgba(120, 92, 190, .3);
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.chat-ico { font-size: 25px; line-height: 1; }
+body:has(.dock) .chat-fab { bottom: calc(100px + env(safe-area-inset-bottom)); } /* 残り時間と決めるボタンの帯の上に */
+body.night .chat-fab { background: #24306f; box-shadow: 0 6px 18px rgba(0, 0, 0, .45); }
+.chat-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #e0456f;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 900;
+  line-height: 22px;
+  display: none;
+}
+.chat-fab.has .chat-badge { display: block; }
+.chat.open .chat-fab { display: none; }
+
+/* 新しい発言の吹き出し（数秒で消える。タップで開く） */
+.chat-bubble {
+  position: fixed;
+  right: max(14px, calc(50vw - 246px));
+  bottom: calc(82px + env(safe-area-inset-bottom));
+  z-index: 8;
+  max-width: min(78vw, 360px);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px 8px 8px;
+  border: 0;
+  border-radius: 18px 18px 4px 18px;
+  background: #fff;
+  color: #2d2b63;
+  font-size: 14px;
+  text-align: left;
+  box-shadow: 0 8px 24px rgba(60, 40, 120, .28);
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+  transition: opacity .2s, transform .2s;
+}
+.chat-bubble.show { opacity: 1; transform: none; pointer-events: auto; }
+body:has(.dock) .chat-bubble { bottom: calc(164px + env(safe-area-inset-bottom)); }
+.chat-bn { font-weight: 900; white-space: nowrap; flex: none; }
+.chat-bt { font-weight: 700; overflow-wrap: anywhere; }
+
+/* 開いた欄（下から出る。キーボードが出たらその上に乗る） */
+.chat-back { position: fixed; inset: 0; z-index: 20; background: rgba(30, 20, 70, .28); display: none; }
+.chat-sheet {
+  position: fixed;
+  left: 50%;
+  bottom: var(--kb, 0px);
+  z-index: 21;
+  width: min(100%, 520px);
+  height: min(62vh, calc(var(--vvh, 100vh) - 70px));
+  transform: translateX(-50%);
+  display: none;
+  flex-direction: column;
+  background: var(--card);
+  color: var(--ink);
+  border-radius: 20px 20px 0 0;
+  box-shadow: 0 -10px 30px rgba(60, 40, 120, .3);
+  padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+}
+.chat.open .chat-back { display: block; }
+.chat.open .chat-sheet { display: flex; }
+.chat-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 8px; border-bottom: 1px solid var(--line); }
+.chat-title { font-weight: 900; font-size: 16px; }
+.chat-x { width: 40px; height: 40px; border: 0; border-radius: 50%; background: var(--soft); color: var(--ink); font-size: 22px; line-height: 1; }
+.chat-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 10px 2px; display: flex; flex-direction: column; gap: 8px; }
+.chat-empty { margin: auto; color: var(--muted); font-size: 13px; text-align: center; padding: 0 20px; }
+.chat-msg { display: flex; align-items: flex-end; gap: 6px; max-width: 86%; }
+.chat-msg.mine { align-self: flex-end; }
+.chat-b { min-width: 0; }
+.chat-name { font-size: 11px; font-weight: 800; color: var(--muted); margin: 0 0 2px 4px; }
+.chat-t { background: var(--soft); color: var(--soft-ink); padding: 7px 12px; border-radius: 16px 16px 16px 4px; font-weight: 700; font-size: 15px; overflow-wrap: anywhere; }
+.chat-msg.mine .chat-t { background: var(--accent); color: #fff; border-radius: 16px 16px 4px 16px; }
+body.night .chat-msg.mine .chat-t { color: #3a2a00; }
+.chat-stamps { display: flex; gap: 6px; overflow-x: auto; padding: 8px 0; scrollbar-width: none; }
+.chat-stamps::-webkit-scrollbar { display: none; }
+.chat-stamp { flex: none; border: 2px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px; padding: 6px 12px; font-size: 14px; font-weight: 800; white-space: nowrap; }
+.chat-stamp:active { background: var(--soft); }
+.chat-row { display: flex; gap: 8px; align-items: center; }
+.chat-inwrap { position: relative; flex: 1; min-width: 0; }
+.chat-in { font-size: 16px; padding: 11px 12px; } /* 16px 未満だと iPhone が画面を拡大する */
+.chat-count { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font-size: 11px; font-weight: 800; color: var(--muted); pointer-events: none; }
+.chat-count.over { color: #e0456f; }
+.chat-send { flex: none; height: 48px; padding: 0 16px; border: 0; border-radius: 14px; background: var(--accent); color: #fff; font-size: 15px; font-weight: 900; }
+body.night .chat-send { color: #3a2a00; }
+body.chat-open { overflow: hidden; }
+
 .loading { display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 80px 0; color: var(--fg-sub); font-weight: 700; }
 .spin { width: 34px; height: 34px; border-radius: 50%; border: 4px solid rgba(124, 108, 240, .2); border-top-color: var(--accent2); animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (prefers-reduced-motion: reduce) {
   .bang, .spot, .mini.medal, .mini.judge, .ppt, .pl-h, .spin, .fw, .runner.go, .rgain.pop, .rmove.pop, body.night::after { animation: none; }
-  .tfill, #toast, .btn, .runner, .rgain { transition: none; }
+  .tfill, #toast, .btn, .runner, .rgain, .chat-bubble { transition: none; }
   .fw { display: none; }
 }
 
